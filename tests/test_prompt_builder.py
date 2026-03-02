@@ -2,6 +2,8 @@
 
 import json
 
+import pytest
+
 from custom_analyser.prompt_builder import build_prompt
 
 
@@ -109,3 +111,56 @@ def test_build_prompt_json_check_case_insensitive():
         field_format="key_value",
     )
     assert "Respond with valid JSON." not in result
+
+
+# --- Schema substitution ---
+
+
+def test_build_prompt_schema_substitution():
+    """JSON schema is injected at {schema} placeholder as formatted JSON."""
+    schema = {
+        "type": "object",
+        "properties": {"doc_type": {"type": "string"}},
+        "required": ["doc_type"],
+    }
+    result = build_prompt(
+        template="Classify:\n{document}\nSchema:\n{schema}\nReturn JSON.",
+        source_fields={"title": "Test"},
+        field_format="key_value",
+        json_schema=schema,
+    )
+    assert '"doc_type"' in result
+    assert '"type": "string"' in result
+    assert "title: Test" in result
+
+
+def test_build_prompt_schema_placeholder_without_schema_errors():
+    """{schema} in template without json_schema raises ValueError."""
+    with pytest.raises(ValueError, match="schema"):
+        build_prompt(
+            template="Classify:\n{document}\n{schema}",
+            source_fields={"title": "Test"},
+            field_format="key_value",
+        )
+
+
+def test_build_prompt_schema_without_placeholder_errors():
+    """json_schema provided without {schema} in template raises ValueError."""
+    schema = {"type": "object", "properties": {}, "required": []}
+    with pytest.raises(ValueError, match="schema"):
+        build_prompt(
+            template="Classify this JSON:\n{document}",
+            source_fields={"title": "Test"},
+            field_format="key_value",
+            json_schema=schema,
+        )
+
+
+def test_build_prompt_no_schema_no_placeholder():
+    """Neither schema nor {schema} placeholder is fine."""
+    result = build_prompt(
+        template="Classify this JSON:\n{document}",
+        source_fields={"title": "Test"},
+        field_format="key_value",
+    )
+    assert "title: Test" in result
