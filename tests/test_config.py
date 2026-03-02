@@ -275,3 +275,45 @@ def test_non_dict_config_file(tmp_path):
     path.write_text("just a string")
     with pytest.raises(ValueError, match="YAML mapping"):
         load_config(path)
+
+
+def test_analysis_hash_deterministic(write_config):
+    """Same config always produces the same 64-char hex hash."""
+    config = load_config(write_config(_minimal_config()))
+    hash_value = config.analysis_hash()
+
+    assert config.analysis_hash() == hash_value
+    assert len(hash_value) == 64
+    assert all(c in "0123456789abcdef" for c in hash_value)
+
+
+def test_analysis_hash_changes_on_analysis_fields(write_config):
+    """Changing any analysis-affecting field produces a different hash."""
+    config_a = load_config(write_config(_minimal_config()))
+
+    modified = _minimal_config()
+    modified["prompt"] = "Different prompt: {document}"
+    config_b = load_config(write_config(modified))
+
+    assert config_a.analysis_hash() != config_b.analysis_hash()
+
+
+def test_analysis_hash_stable_on_operational_fields(write_config):
+    """Changing only operational fields does NOT change the hash."""
+    config_a = load_config(write_config(_minimal_config()))
+
+    modified = _minimal_config()
+    modified["database"]["connection_env_var"] = "DIFFERENT_MONGO_URI"
+    modified["api"]["api_key_env_var"] = "DIFFERENT_KEY"
+    modified["api"]["base_url"] = "https://different.url.com"
+    modified["api"]["timeout_seconds"] = 300
+    modified["processing"] = {
+        "max_concurrent": 50,
+        "max_retries": 10,
+        "requests_per_minute": 200,
+    }
+    modified["logging"] = {"console_level": "DEBUG", "file_level": "WARNING"}
+    modified["pricing"] = {"input_per_million": 5.0, "output_per_million": 20.0}
+    config_b = load_config(write_config(modified))
+
+    assert config_a.analysis_hash() == config_b.analysis_hash()

@@ -1,5 +1,7 @@
 """Configuration loading and validation for the custom analyser."""
 
+import hashlib
+import json
 from pathlib import Path
 from typing import Any, Literal, Optional
 
@@ -83,6 +85,43 @@ class Config(BaseModel):
     logging: LoggingConfig = Field(default_factory=LoggingConfig)
     pricing: PricingConfig = Field(default_factory=PricingConfig)
     aggregations: Optional[list[dict[str, Any]]] = None
+
+    def analysis_hash(self) -> str:
+        """Compute SHA-256 hash of analysis-affecting config fields.
+
+        Only fields that could change LLM output are included. Operational
+        fields (connection details, processing settings, logging, pricing)
+        are excluded so tweaking them doesn't trigger version bumps.
+
+        See design.md Section 3 (Config Hash) for the field list.
+        """
+        hashed = {
+            "analysis_key": self.analysis_key,
+            "prompt": self.prompt,
+            "fields": self.fields,
+            "field_format": self.field_format,
+            "output_schema": self.output_schema,
+            "llm": {
+                "model_id": self.llm.model_id,
+                "temperature": self.llm.temperature,
+                "max_tokens": self.llm.max_tokens,
+                "reasoning_effort": self.llm.reasoning_effort,
+            },
+            "selection": {
+                "query": self.selection.query,
+                "limit": self.selection.limit,
+                "random_sample": self.selection.random_sample,
+            },
+            "database": {
+                "name": self.database.name,
+                "collection": self.database.collection,
+            },
+            "api": {
+                "provider": self.api.provider,
+            },
+        }
+        canonical = json.dumps(hashed, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(canonical.encode()).hexdigest()
 
 
 def load_config(path: Path | str) -> Config:
