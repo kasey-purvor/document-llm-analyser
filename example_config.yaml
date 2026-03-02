@@ -1,0 +1,102 @@
+# Custom Analyser - Example Configuration
+# =========================================
+# Copy this file, rename it, and modify for your analysis.
+# Run: python -m custom_analyser --config your_config.yaml
+
+# Unique name for this analysis (lowercase, numbers, hyphens, underscores only)
+analysis_key: my_analysis
+
+# MongoDB connection
+database:
+  connection_env_var: MONGO_URI      # Environment variable with connection string
+  name: my_database
+  collection: my_collection
+
+# Document selection (all optional)
+selection:
+  query: {}                          # MongoDB query filter ({} = all documents)
+  limit: 0                           # Max documents to process (0 = no limit)
+  random_sample: false               # Randomly sample instead of taking first N
+
+# Fields to extract from each document
+# Supports dot notation for nested fields (e.g., "metadata.jurisdiction")
+fields:
+  - title
+  - content
+
+# How extracted fields are formatted in the prompt
+# "key_value" (default): title: Some Title\ncontent: ...
+# "json": {"title": "Some Title", "content": "..."}
+field_format: key_value
+
+# Prompt template
+# {document} is replaced with the formatted extracted fields
+# {schema} is replaced with the output schema (if defined)
+prompt: |
+  Analyse the following document and classify it.
+
+  {document}
+
+  Respond with JSON containing "doc_type" and "confidence".
+
+# Expected output structure (optional - enables response validation)
+# Uncomment and modify to validate LLM responses against a schema.
+# output_schema:
+#   doc_type:
+#     type: string
+#     enum: [regulation, statute, guidance, other]
+#   confidence:
+#     type: number
+#   reasoning:
+#     type: string
+
+# LLM settings
+llm:
+  model_id: openai/gpt-4o-mini       # Model identifier
+  temperature: 0                      # 0 = deterministic (ignored with reasoning_effort)
+  # max_tokens: null                  # null = model default
+  # reasoning_effort: medium          # For reasoning models: low, medium, high
+
+# API provider
+api:
+  provider: openrouter                # "openrouter" or "openai"
+  api_key_env_var: OPENROUTER_API_KEY # Environment variable with API key
+  # base_url: null                    # Override provider default URL
+  timeout_seconds: 120                # Request timeout (LLM calls can take 30-120s)
+
+# Processing settings
+processing:
+  max_concurrent: 20                  # Concurrent workers
+  max_retries: 3                      # Retries per document on failure
+  backoff_seconds: [1, 3, 8]          # Backoff between retries
+  requests_per_minute: 0              # RPM rate limit (0 = no limit)
+  consecutive_failure_limit: 10       # Fatal after N consecutive same-type errors
+  error_rate_window: 30               # Sliding window size for error rate detection
+  error_rate_threshold: 0.5           # Fatal if error type exceeds 50% of window
+
+# Logging
+logging:
+  console_level: INFO                 # Console: DEBUG, INFO, WARNING, ERROR
+  file_level: DEBUG                   # File: DEBUG, INFO, WARNING, ERROR
+
+# Cost estimation (per million tokens, in USD)
+# Set to 0 to skip cost display (tokens still tracked)
+pricing:
+  input_per_million: 0
+  output_per_million: 0
+
+# Custom aggregations (optional - run after all documents are processed)
+# aggregations:
+#   - name: type_by_jurisdiction
+#     type: cross_tab
+#     row_field: doc_type
+#     column_field: jurisdiction
+#
+#   - name: all_cross_references
+#     type: flatten_count
+#     field: cross_references
+#
+#   - name: confidence_by_type
+#     type: group_stats
+#     group_by: doc_type
+#     stat_field: confidence

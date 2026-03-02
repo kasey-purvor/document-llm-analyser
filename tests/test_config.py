@@ -1,9 +1,13 @@
 """Tests for config loading and validation."""
 
+from pathlib import Path
+
 import pytest
 from pydantic import ValidationError
 
 from custom_analyser.config import load_config
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 
 def _minimal_config():
@@ -317,3 +321,11 @@ def test_analysis_hash_stable_on_operational_fields(write_config):
     config_b = load_config(write_config(modified))
 
     assert config_a.analysis_hash() == config_b.analysis_hash()
+
+
+def test_example_config_validates():
+    """example_config.yaml at project root loads without errors."""
+    config = load_config(PROJECT_ROOT / "example_config.yaml")
+    assert config.analysis_key
+    assert config.prompt
+    assert len(config.fields) > 0
