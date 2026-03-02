@@ -1,64 +1,80 @@
 """Configuration loading and validation for the custom analyser."""
 
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 import yaml
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class DatabaseConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     connection_env_var: str
     name: str
     collection: str
 
 
 class SelectionConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     query: dict[str, Any] = Field(default_factory=dict)
     limit: int = 0
     random_sample: bool = False
 
 
 class LLMConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     model_id: str
     temperature: float = 0.0
     max_tokens: Optional[int] = None
-    reasoning_effort: Optional[str] = None
+    reasoning_effort: Optional[Literal["low", "medium", "high"]] = None
 
 
 class APIConfig(BaseModel):
-    provider: str
+    model_config = ConfigDict(extra="forbid")
+
+    provider: Literal["openrouter", "openai"]
     api_key_env_var: str
     base_url: Optional[str] = None
     timeout_seconds: int = 120
 
 
 class ProcessingConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     max_concurrent: int = 20
     max_retries: int = 3
     backoff_seconds: list[float] = Field(default_factory=lambda: [1.0, 3.0, 8.0])
     requests_per_minute: int = 0
     consecutive_failure_limit: int = 10
     error_rate_window: int = 30
-    error_rate_threshold: float = 0.5
+    error_rate_threshold: float = Field(default=0.5, ge=0.0, le=1.0)
 
 
 class LoggingConfig(BaseModel):
-    console_level: str = "INFO"
-    file_level: str = "DEBUG"
+    model_config = ConfigDict(extra="forbid")
+
+    console_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
+    file_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "DEBUG"
 
 
 class PricingConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     input_per_million: float = 0.0
     output_per_million: float = 0.0
 
 
 class Config(BaseModel):
-    analysis_key: str
+    model_config = ConfigDict(extra="forbid")
+
+    analysis_key: str = Field(pattern=r"^[a-z0-9_-]+$")
     database: DatabaseConfig
     selection: SelectionConfig = Field(default_factory=SelectionConfig)
     fields: list[str]
-    field_format: str = "key_value"
+    field_format: Literal["key_value", "json"] = "key_value"
     prompt: str
     output_schema: Optional[dict[str, Any]] = None
     llm: LLMConfig

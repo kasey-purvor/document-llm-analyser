@@ -1,5 +1,8 @@
 """Tests for config loading and validation."""
 
+import pytest
+from pydantic import ValidationError
+
 from custom_analyser.config import load_config
 
 
@@ -184,3 +187,91 @@ def test_load_minimal_config_defaults(write_config):
     # Pricing defaults
     assert config.pricing.input_per_million == 0.0
     assert config.pricing.output_per_million == 0.0
+
+
+def test_invalid_analysis_key_format(write_config):
+    """analysis_key with uppercase or special chars is rejected."""
+    config_dict = _minimal_config()
+    config_dict["analysis_key"] = "Invalid Key!"
+    with pytest.raises(ValidationError, match="analysis_key"):
+        load_config(write_config(config_dict))
+
+
+def test_invalid_field_format(write_config):
+    """field_format must be 'key_value' or 'json'."""
+    config_dict = _minimal_config()
+    config_dict["field_format"] = "xml"
+    with pytest.raises(ValidationError, match="field_format"):
+        load_config(write_config(config_dict))
+
+
+def test_invalid_api_provider(write_config):
+    """api.provider must be 'openrouter' or 'openai'."""
+    config_dict = _minimal_config()
+    config_dict["api"]["provider"] = "anthropic"
+    with pytest.raises(ValidationError, match="provider"):
+        load_config(write_config(config_dict))
+
+
+def test_invalid_reasoning_effort(write_config):
+    """llm.reasoning_effort must be low, medium, or high."""
+    config_dict = _minimal_config()
+    config_dict["llm"]["reasoning_effort"] = "extreme"
+    with pytest.raises(ValidationError, match="reasoning_effort"):
+        load_config(write_config(config_dict))
+
+
+def test_invalid_log_level(write_config):
+    """Logging levels must be DEBUG, INFO, WARNING, or ERROR."""
+    config_dict = _minimal_config()
+    config_dict["logging"] = {"console_level": "TRACE"}
+    with pytest.raises(ValidationError, match="console_level"):
+        load_config(write_config(config_dict))
+
+
+def test_missing_required_field(write_config):
+    """Missing a required top-level field raises ValidationError."""
+    config_dict = _minimal_config()
+    del config_dict["prompt"]
+    with pytest.raises(ValidationError, match="prompt"):
+        load_config(write_config(config_dict))
+
+
+def test_missing_required_nested_field(write_config):
+    """Missing a required nested field raises ValidationError."""
+    config_dict = _minimal_config()
+    del config_dict["database"]["name"]
+    with pytest.raises(ValidationError, match="name"):
+        load_config(write_config(config_dict))
+
+
+def test_error_rate_threshold_out_of_range(write_config):
+    """error_rate_threshold must be between 0.0 and 1.0."""
+    config_dict = _minimal_config()
+    config_dict["processing"] = {"error_rate_threshold": 1.5}
+    with pytest.raises(ValidationError, match="error_rate_threshold"):
+        load_config(write_config(config_dict))
+
+
+def test_unknown_config_key_rejected(write_config):
+    """Unknown top-level config keys are rejected (catches typos)."""
+    config_dict = _minimal_config()
+    config_dict["anlaysis_key_typo"] = "oops"
+    with pytest.raises(ValidationError):
+        load_config(write_config(config_dict))
+
+
+def test_empty_config_file(tmp_path):
+    """Empty config file raises ValueError."""
+    path = tmp_path / "empty.yaml"
+    path.write_text("")
+    with pytest.raises(ValueError, match="empty"):
+        load_config(path)
+
+
+def test_non_dict_config_file(tmp_path):
+    """Config file with non-mapping content raises ValueError."""
+    path = tmp_path / "bad.yaml"
+    path.write_text("just a string")
+    with pytest.raises(ValueError, match="YAML mapping"):
+        load_config(path)
