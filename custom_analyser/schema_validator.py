@@ -4,6 +4,7 @@ Translates simplified YAML schema definitions to JSON Schema and validates
 LLM responses against them using the jsonschema library.
 """
 
+import jsonschema
 from typing import Any
 
 
@@ -56,3 +57,31 @@ def _field_to_schema(field_def: dict) -> dict:
         schema["items"] = _field_to_schema(field_def["items"])
 
     return schema
+
+
+class SchemaValidationError(Exception):
+    """LLM response doesn't match the expected output schema.
+
+    Attributes:
+        message: Human-readable description of the validation failure.
+    """
+
+    def __init__(self, message: str):
+        self.message = message
+        super().__init__(message)
+
+
+def validate_response(data: dict, json_schema: dict) -> None:
+    """Validate parsed LLM response data against a JSON Schema.
+
+    Args:
+        data: The parsed response dict to validate.
+        json_schema: JSON Schema dict (from build_json_schema).
+
+    Raises:
+        SchemaValidationError: If validation fails, with a descriptive message.
+    """
+    try:
+        jsonschema.validate(data, json_schema)
+    except jsonschema.ValidationError as e:
+        raise SchemaValidationError(e.message) from e
