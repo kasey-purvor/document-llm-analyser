@@ -329,3 +329,69 @@ def test_example_config_validates():
     assert config.analysis_key
     assert config.prompt
     assert len(config.fields) > 0
+
+
+@pytest.mark.parametrize(
+    "field_path,override_value",
+    [
+        # Top-level hashed fields
+        ("analysis_key", "different_key"),
+        ("prompt", "Different prompt: {document}"),
+        ("fields", ["title", "content", "extra_field"]),
+        ("field_format", "json"),
+        ("output_schema", {"doc_type": {"type": "string"}}),
+        # Nested hashed fields
+        ("llm.model_id", "anthropic/claude-sonnet-4"),
+        ("llm.temperature", 0.7),
+        ("llm.max_tokens", 500),
+        ("llm.reasoning_effort", "high"),
+        ("selection.query", {"status": "active"}),
+        ("selection.limit", 50),
+        ("selection.random_sample", True),
+        ("database.name", "different_db"),
+        ("database.collection", "different_collection"),
+        ("api.provider", "openai"),
+    ],
+)
+def test_analysis_hash_covers_each_hashed_field(write_config, field_path, override_value):
+    """Changing any single hashed field must produce a different hash."""
+    config_a = load_config(write_config(_minimal_config()))
+
+    modified = _minimal_config()
+    # Navigate dotted path to set the override value (create intermediate dicts if absent)
+    parts = field_path.split(".")
+    target = modified
+    for part in parts[:-1]:
+        target = target.setdefault(part, {})
+    target[parts[-1]] = override_value
+
+    config_b = load_config(write_config(modified))
+
+    assert config_a.analysis_hash() != config_b.analysis_hash(), (
+        f"Hash did not change when '{field_path}' was modified"
+    )
+
+
+def test_empty_fields_list_rejected(write_config):
+    """fields must contain at least one entry."""
+    config_dict = _minimal_config()
+    config_dict["fields"] = []
+    with pytest.raises(ValidationError, match="fields"):
+        load_config(write_config(config_dict))
+
+
+def test_unknown_nested_config_key_rejected(write_config):
+    """Unknown keys in nested config sections are also rejected."""
+    config_dict = _minimal_config()
+    config_dict["database"]["connecton_env_var"] = "TYPO"  # typo of connection_env_var
+    with pytest.raises(ValidationError):
+        load_config(write_config(config_dict))
+
+
+def test_error_rate_threshold_boundary_values(write_config):
+    """error_rate_threshold accepts exactly 0.0 and 1.0 (ge/le not gt/lt)."""
+    for boundary in [0.0, 1.0]:
+        config_dict = _minimal_config()
+        config_dict["processing"] = {"error_rate_threshold": boundary}
+        config = load_config(write_config(config_dict))
+        assert config.processing.error_rate_threshold == boundary

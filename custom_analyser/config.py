@@ -75,7 +75,7 @@ class Config(BaseModel):
     analysis_key: str = Field(pattern=r"^[a-z0-9_-]+$")
     database: DatabaseConfig
     selection: SelectionConfig = Field(default_factory=SelectionConfig)
-    fields: list[str]
+    fields: list[str] = Field(min_length=1)
     field_format: Literal["key_value", "json"] = "key_value"
     prompt: str
     output_schema: Optional[dict[str, Any]] = None
