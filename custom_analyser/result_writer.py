@@ -1,0 +1,34 @@
+"""Disk output — atomic per-document writes, config snapshots, aggregation."""
+
+from pathlib import Path
+
+
+class ResultWriter:
+    """Handles all disk output for a run.
+
+    Constructor computes the run path: base_dir/output/{key}/run_{N}.
+    Uses atomic writes (tmp + fsync + rename) for per-document results.
+    See architecture.md Section 6 (Key Constraints).
+    """
+
+    def __init__(
+        self,
+        analysis_key: str,
+        run_number: int,
+        base_dir: Path = Path.cwd(),
+    ):
+        self._run_dir = base_dir / "output" / analysis_key / f"run_{run_number}"
+
+    def setup_run_directory(self, config_yaml: str) -> Path:
+        """Create the run directory tree and write the frozen config snapshot.
+
+        Creates: output/{key}/run_{N}/results/
+        Writes: output/{key}/run_{N}/config.yaml (verbatim copy of raw YAML)
+
+        Returns the run directory path (orchestrator uses this for log handler setup).
+        """
+        results_dir = self._run_dir / "results"
+        results_dir.mkdir(parents=True, exist_ok=True)
+        config_path = self._run_dir / "config.yaml"
+        config_path.write_text(config_yaml)
+        return self._run_dir
