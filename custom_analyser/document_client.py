@@ -57,3 +57,40 @@ class DocumentClient:
 
     def __init__(self, db: pymongo.database.Database, collection_name: str):
         self._collection = db[collection_name]
+
+    def count_documents(self, query: dict) -> int:
+        """Count documents matching the selection query."""
+        return self._collection.count_documents(query)
+
+    def check_field_coverage(
+        self, fields: list[str], query: dict
+    ) -> list[FieldCoverage]:
+        """Check field existence across all matched documents via aggregation.
+
+        Single pipeline: $match → $group with per-field conditional counts.
+        Dot-notation fields work natively in MongoDB's $type operator.
+        """
+        group_stage: dict[str, Any] = {"_id": None, "_total": {"$sum": 1}}
+        for i, field in enumerate(fields):
+            group_stage[f"_f{i}"] = {
+                "$sum": {
+                    "$cond": [{"$ne": [{"$type": f"${field}"}, "missing"]}, 1, 0]
+                }
+            }
+
+        pipeline: list[dict] = [{"$match": query}, {"$group": group_stage}]
+        results = list(self._collection.aggregate(pipeline))
+
+        if not results:
+            return [FieldCoverage(field=f, total_docs=0, docs_with_field=0, percentage=0.0) for f in fields]
+
+        row = results[0]
+        total = row["_total"]
+        coverage = []
+        for i, field in enumerate(fields):
+            count = row[f"_f{i}"]
+            pct = (count / total * 100.0) if total > 0 else 0.0
+            coverage.append(FieldCoverage(
+                field=field, total_docs=total, docs_with_field=count, percentage=pct
+            ))
+        return coverage
