@@ -112,12 +112,36 @@ class OpenAICompatibleProvider:
         self._client.close()
 
     def _build_request_body(self, prompt: str) -> dict:
-        """Build request payload. Minimal version — parameter mapping in Task 3."""
-        return {
+        """Build the provider-specific request payload.
+
+        Always: model, messages, response_format (json_object).
+        Non-reasoning: temperature, max_tokens.
+        Reasoning + OpenAI: max_completion_tokens, reasoning_effort.
+        Reasoning + OpenRouter: max_tokens, reasoning.effort.
+        """
+        body: dict = {
             "model": self._model_id,
             "messages": [{"role": "user", "content": prompt}],
             "response_format": {"type": "json_object"},
         }
+        is_reasoning = self._reasoning_effort is not None
+
+        if not is_reasoning:
+            body["temperature"] = self._temperature
+
+        if self._max_tokens is not None:
+            if is_reasoning and self._provider == "openai":
+                body["max_completion_tokens"] = self._max_tokens
+            else:
+                body["max_tokens"] = self._max_tokens
+
+        if is_reasoning:
+            if self._provider == "openai":
+                body["reasoning_effort"] = self._reasoning_effort
+            elif self._provider == "openrouter":
+                body["reasoning"] = {"effort": self._reasoning_effort}
+
+        return body
 
     def _parse_http_response(self, response: httpx.Response) -> LLMResponse:
         """Extract LLM fields from a successful OpenAI-format JSON response."""

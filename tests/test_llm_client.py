@@ -124,3 +124,55 @@ class TestSendHappyPath:
     def test_close_does_not_raise(self):
         provider = _make_provider(lambda r: _make_success_response())
         provider.close()  # Should not raise
+
+
+class TestRequestBody:
+    """Provider-specific parameter mapping in the request body.
+
+    See architecture.md Section 2.1 parameter mapping table.
+    """
+
+    def _capture_body(self, **provider_overrides):
+        """Send a request and return the captured JSON body."""
+        captured = []
+
+        def handler(request):
+            captured.append(json.loads(request.content))
+            return _make_success_response()
+
+        provider = _make_provider(handler, **provider_overrides)
+        provider.send("test")
+        return captured[0]
+
+    def test_non_reasoning_includes_temperature_and_max_tokens(self):
+        body = self._capture_body(temperature=0.7, max_tokens=1000)
+        assert body["temperature"] == 0.7
+        assert body["max_tokens"] == 1000
+        assert "reasoning_effort" not in body
+        assert "reasoning" not in body
+        assert "max_completion_tokens" not in body
+
+    def test_reasoning_openai_parameters(self):
+        body = self._capture_body(
+            reasoning_effort="medium", max_tokens=4096, provider="openai"
+        )
+        assert "temperature" not in body
+        assert body["max_completion_tokens"] == 4096
+        assert body["reasoning_effort"] == "medium"
+        assert "max_tokens" not in body
+        assert "reasoning" not in body
+
+    def test_reasoning_openrouter_parameters(self):
+        body = self._capture_body(
+            reasoning_effort="high", max_tokens=4096, provider="openrouter"
+        )
+        assert "temperature" not in body
+        assert body["max_tokens"] == 4096
+        assert body["reasoning"] == {"effort": "high"}
+        assert "max_completion_tokens" not in body
+        assert "reasoning_effort" not in body
+
+    def test_max_tokens_none_omitted_from_body(self):
+        body = self._capture_body(max_tokens=None)
+        assert "max_tokens" not in body
+        assert "max_completion_tokens" not in body
