@@ -98,13 +98,20 @@ class OpenAICompatibleProvider:
             FatalProviderError: On immediately fatal conditions (401/403).
         """
         body = self._build_request_body(prompt)
-        response = self._client.post(
-            f"{self._base_url}/chat/completions",
-            json=body,
-            headers={"Authorization": f"Bearer {self._api_key}"},
-        )
+        try:
+            response = self._client.post(
+                f"{self._base_url}/chat/completions",
+                json=body,
+                headers={"Authorization": f"Bearer {self._api_key}"},
+            )
+        except httpx.TimeoutException:
+            raise LLMError(
+                "timeout", retriable=True, message="Request timed out"
+            )
+
         if response.status_code == 200:
             return self._parse_http_response(response)
+
         raise self._classify_error(response)
 
     def close(self) -> None:
@@ -157,7 +164,46 @@ class OpenAICompatibleProvider:
         )
 
     def _classify_error(self, response: httpx.Response) -> LLMError | FatalProviderError:
-        """Stub — proper error classification added in Task 4."""
+        """Map HTTP status codes and body content to error types.
+
+        See architecture.md Section 2.1 error classification table.
+        """
+        status = response.status_code
+
+        if status in (401, 403):
+            return FatalProviderError(
+                f"Authentication failed (HTTP {status})"
+            )
+
+        if status == 429:
+            return LLMError(
+                "rate_limit",
+                retriable=True,
+                message=f"Rate limited (HTTP 429)",
+            )
+
+        if status in (500, 502, 503):
+            return LLMError(
+                "api_error",
+                retriable=True,
+                message=f"Server error (HTTP {status})",
+            )
+
+        # 400-level: check for context length indicators
+        body_text = response.text
+        body_lower = body_text.lower()
+        if (
+            "maximum context length" in body_lower
+            or "context_length_exceeded" in body_lower
+        ):
+            return LLMError(
+                "context_length_exceeded",
+                retriable=False,
+                message=f"Context length exceeded: {body_text[:200]}",
+            )
+
         return LLMError(
-            "stub_error", retriable=False, message="Not yet implemented"
+            "api_error",
+            retriable=True,
+            message=f"API error (HTTP {status}): {body_text[:200]}",
         )

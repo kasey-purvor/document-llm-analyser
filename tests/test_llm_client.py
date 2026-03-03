@@ -176,3 +176,69 @@ class TestRequestBody:
         body = self._capture_body(max_tokens=None)
         assert "max_tokens" not in body
         assert "max_completion_tokens" not in body
+
+
+class TestErrorClassification:
+    """Error mapping from HTTP signals to LLMError/FatalProviderError.
+
+    See architecture.md Section 2.1 error classification table.
+    """
+
+    def test_timeout_raises_retriable_error(self):
+        def handler(request):
+            raise httpx.ReadTimeout("timed out")
+
+        provider = _make_provider(handler)
+        with pytest.raises(LLMError) as exc_info:
+            provider.send("test")
+        assert exc_info.value.error_type == "timeout"
+        assert exc_info.value.retriable is True
+
+    @pytest.mark.parametrize("status_code", [500, 502, 503])
+    def test_server_error_raises_retriable_api_error(self, status_code):
+        provider = _make_provider(
+            lambda r: httpx.Response(status_code, text="server error")
+        )
+        with pytest.raises(LLMError) as exc_info:
+            provider.send("test")
+        assert exc_info.value.error_type == "api_error"
+        assert exc_info.value.retriable is True
+
+    def test_rate_limit_raises_retriable_error(self):
+        provider = _make_provider(
+            lambda r: httpx.Response(429, text="rate limited")
+        )
+        with pytest.raises(LLMError) as exc_info:
+            provider.send("test")
+        assert exc_info.value.error_type == "rate_limit"
+        assert exc_info.value.retriable is True
+
+    @pytest.mark.parametrize("status_code", [401, 403])
+    def test_auth_error_raises_fatal_provider_error(self, status_code):
+        provider = _make_provider(
+            lambda r: httpx.Response(status_code, text="unauthorized")
+        )
+        with pytest.raises(FatalProviderError):
+            provider.send("test")
+
+    @pytest.mark.parametrize("error_body", [
+        '{"error": {"message": "maximum context length exceeded"}}',
+        '{"error": {"code": "context_length_exceeded"}}',
+    ])
+    def test_context_length_raises_non_retriable_error(self, error_body):
+        provider = _make_provider(
+            lambda r: httpx.Response(400, text=error_body)
+        )
+        with pytest.raises(LLMError) as exc_info:
+            provider.send("test")
+        assert exc_info.value.error_type == "context_length_exceeded"
+        assert exc_info.value.retriable is False
+
+    def test_other_client_error_raises_retriable_api_error(self):
+        provider = _make_provider(
+            lambda r: httpx.Response(400, text='{"error": "bad request"}')
+        )
+        with pytest.raises(LLMError) as exc_info:
+            provider.send("test")
+        assert exc_info.value.error_type == "api_error"
+        assert exc_info.value.retriable is True
