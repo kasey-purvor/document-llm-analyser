@@ -123,3 +123,150 @@ class TestCheckFieldCoverage:
 
         assert coverage[0].total_docs == 1
         assert coverage[0].docs_with_field == 1
+
+
+class TestSampleDocuments:
+
+    def test_returns_projected_documents(self, test_db):
+        test_db["docs"].insert_many([
+            {"title": "A", "content": "...", "extra": "ignored"},
+            {"title": "B", "content": "...", "extra": "ignored"},
+        ])
+        client = DocumentClient(test_db, "docs")
+        docs = client.sample_documents({}, ["title", "content"])
+
+        assert len(docs) == 2
+        for doc in docs:
+            assert "title" in doc
+            assert "content" in doc
+            assert "extra" not in doc
+            assert "_id" in doc
+
+    def test_respects_limit(self, test_db):
+        test_db["docs"].insert_many([{"title": str(i)} for i in range(10)])
+        client = DocumentClient(test_db, "docs")
+        docs = client.sample_documents({}, ["title"], limit=3)
+        assert len(docs) == 3
+
+    def test_applies_query(self, test_db):
+        test_db["docs"].insert_many([
+            {"title": "A", "status": "active"},
+            {"title": "B", "status": "archived"},
+        ])
+        client = DocumentClient(test_db, "docs")
+        docs = client.sample_documents({"status": "active"}, ["title"])
+        assert len(docs) == 1
+        assert docs[0]["title"] == "A"
+
+
+class TestDetectExistingResults:
+
+    def test_no_results_returns_none(self, test_db):
+        test_db["docs"].insert_one({"title": "A"})
+        client = DocumentClient(test_db, "docs")
+        assert client.detect_existing_results("classification", {}) is None
+
+    def test_single_run(self, test_db):
+        test_db["docs"].insert_one({
+            "title": "A",
+            "_analysis": {
+                "classification": {
+                    "run_1": {"status": "success", "config_hash": "abc123"},
+                }
+            },
+        })
+        client = DocumentClient(test_db, "docs")
+        info = client.detect_existing_results("classification", {})
+
+        assert info is not None
+        assert info.latest_run_number == 1
+        assert info.config_hash == "abc123"
+
+    def test_multiple_runs_returns_highest(self, test_db):
+        test_db["docs"].insert_one({
+            "title": "A",
+            "_analysis": {
+                "classification": {
+                    "run_1": {"status": "success", "config_hash": "hash_v1"},
+                    "run_2": {"status": "success", "config_hash": "hash_v2"},
+                    "run_3": {"status": "success", "config_hash": "hash_v3"},
+                }
+            },
+        })
+        client = DocumentClient(test_db, "docs")
+        info = client.detect_existing_results("classification", {})
+
+        assert info.latest_run_number == 3
+        assert info.config_hash == "hash_v3"
+
+    def test_respects_query_filter(self, test_db):
+        test_db["docs"].insert_many([
+            {
+                "status": "active",
+                "_analysis": {"cls": {"run_1": {"status": "success", "config_hash": "h1"}}},
+            },
+            {"status": "archived"},
+        ])
+        client = DocumentClient(test_db, "docs")
+
+        info = client.detect_existing_results("cls", {"status": "active"})
+        assert info is not None
+        assert info.latest_run_number == 1
+
+        info = client.detect_existing_results("cls", {"status": "archived"})
+        assert info is None
+
+    def test_different_analysis_key_ignored(self, test_db):
+        test_db["docs"].insert_one({
+            "_analysis": {
+                "other_key": {"run_1": {"status": "success", "config_hash": "h1"}},
+            },
+        })
+        client = DocumentClient(test_db, "docs")
+        assert client.detect_existing_results("classification", {}) is None
+
+
+class TestGetResumeStatuses:
+
+    def test_mixed_statuses(self, test_db):
+        test_db["docs"].insert_many([
+            {
+                "_id": ObjectId("000000000000000000000001"),
+                "_analysis": {"cls": {"run_1": {"status": "success"}}},
+            },
+            {
+                "_id": ObjectId("000000000000000000000002"),
+                "_analysis": {"cls": {"run_1": {"status": "error"}}},
+            },
+            {"_id": ObjectId("000000000000000000000003")},
+        ])
+        client = DocumentClient(test_db, "docs")
+        statuses = client.get_resume_statuses("cls", "run_1", {})
+
+        assert statuses["000000000000000000000001"] == "success"
+        assert statuses["000000000000000000000002"] == "error"
+        assert statuses["000000000000000000000003"] is None
+
+    def test_with_query_filter(self, test_db):
+        test_db["docs"].insert_many([
+            {
+                "_id": ObjectId("000000000000000000000001"),
+                "status": "active",
+                "_analysis": {"cls": {"run_1": {"status": "success"}}},
+            },
+            {
+                "_id": ObjectId("000000000000000000000002"),
+                "status": "archived",
+            },
+        ])
+        client = DocumentClient(test_db, "docs")
+        statuses = client.get_resume_statuses("cls", "run_1", {"status": "active"})
+
+        assert len(statuses) == 1
+        assert statuses["000000000000000000000001"] == "success"
+
+    def test_empty_collection(self, test_db):
+        test_db.create_collection("empty")
+        client = DocumentClient(test_db, "empty")
+        statuses = client.get_resume_statuses("cls", "run_1", {})
+        assert statuses == {}

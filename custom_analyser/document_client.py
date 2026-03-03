@@ -94,3 +94,77 @@ class DocumentClient:
                 field=field, total_docs=total, docs_with_field=count, percentage=pct
             ))
         return coverage
+
+    def sample_documents(
+        self, query: dict, fields: list[str], limit: int = 100
+    ) -> list[dict]:
+        """Fetch up to `limit` documents with projection limited to configured fields.
+
+        Returns raw MongoDB documents (dicts). Used for pre-flight inspection:
+        array-in-path detection and cost estimation token counting.
+        """
+        projection = {field: 1 for field in fields}
+        cursor = self._collection.find(query, projection).limit(limit)
+        return list(cursor)
+
+    def detect_existing_results(
+        self, analysis_key: str, query: dict
+    ) -> ExistingResultsInfo | None:
+        """Find the highest run number and its config_hash for an analysis key.
+
+        Uses $objectToArray aggregation on source documents. Returns None if no
+        documents have results for this analysis key.
+        """
+        pipeline = [
+            {"$match": {**query, f"_analysis.{analysis_key}": {"$exists": True}}},
+            {"$project": {"runs": {"$objectToArray": f"$_analysis.{analysis_key}"}}},
+            {"$unwind": "$runs"},
+            {
+                "$addFields": {
+                    "run_num": {
+                        "$toInt": {
+                            "$arrayElemAt": [{"$split": ["$runs.k", "_"]}, 1]
+                        }
+                    }
+                }
+            },
+            {"$sort": {"run_num": -1}},
+            {"$limit": 1},
+            {
+                "$project": {
+                    "_id": 0,
+                    "latest_run_number": "$run_num",
+                    "config_hash": "$runs.v.config_hash",
+                }
+            },
+        ]
+        results = list(self._collection.aggregate(pipeline))
+        if not results:
+            return None
+        row = results[0]
+        return ExistingResultsInfo(
+            latest_run_number=row["latest_run_number"],
+            config_hash=row["config_hash"],
+        )
+
+    def get_resume_statuses(
+        self, analysis_key: str, run_key: str, query: dict
+    ) -> dict[str, str | None]:
+        """Get per-document processing status for a specific run.
+
+        Returns {doc_id: status} where status is "success", "error", or None
+        (unprocessed). Used for resume partitioning in pre-flight.
+        """
+        field_path = f"_analysis.{analysis_key}.{run_key}.status"
+        projection = {field_path: 1}
+        result = {}
+        for doc in self._collection.find(query, projection):
+            doc_id = str(doc["_id"])
+            status = (
+                doc.get("_analysis", {})
+                .get(analysis_key, {})
+                .get(run_key, {})
+                .get("status")
+            )
+            result[doc_id] = status
+        return result
