@@ -365,6 +365,10 @@ def test_analysis_hash_covers_each_hashed_field(write_config, field_path, overri
         target = target.setdefault(part, {})
     target[parts[-1]] = override_value
 
+    # random_sample requires limit > 0 to pass validation
+    if field_path == "selection.random_sample":
+        modified["selection"]["limit"] = 50
+
     config_b = load_config(write_config(modified))
 
     assert config_a.analysis_hash() != config_b.analysis_hash(), (
@@ -395,3 +399,20 @@ def test_error_rate_threshold_boundary_values(write_config):
         config_dict["processing"] = {"error_rate_threshold": boundary}
         config = load_config(write_config(config_dict))
         assert config.processing.error_rate_threshold == boundary
+
+
+def test_random_sample_without_limit_rejected(write_config):
+    """random_sample=True with limit=0 is a config validation error."""
+    config_dict = _minimal_config()
+    config_dict["selection"] = {"random_sample": True, "limit": 0}
+    with pytest.raises(ValidationError, match="random_sample"):
+        load_config(write_config(config_dict))
+
+
+def test_random_sample_with_limit_accepted(write_config):
+    """random_sample=True with limit>0 is valid."""
+    config_dict = _minimal_config()
+    config_dict["selection"] = {"random_sample": True, "limit": 50}
+    config = load_config(write_config(config_dict))
+    assert config.selection.random_sample is True
+    assert config.selection.limit == 50

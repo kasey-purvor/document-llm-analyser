@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any, Literal, Optional
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class DatabaseConfig(BaseModel):
@@ -23,6 +23,15 @@ class SelectionConfig(BaseModel):
     query: dict[str, Any] = Field(default_factory=dict)
     limit: int = 0
     random_sample: bool = False
+
+    @model_validator(mode="after")
+    def _validate_random_sample_requires_limit(self):
+        if self.random_sample and self.limit == 0:
+            raise ValueError(
+                "random_sample requires a limit — set limit > 0 to specify "
+                "how many documents to sample"
+            )
+        return self
 
 
 class LLMConfig(BaseModel):
