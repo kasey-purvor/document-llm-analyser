@@ -347,3 +347,91 @@ class TestFetchDocuments:
         # All docs should have valid extracted fields
         for doc in docs:
             assert doc.source_fields["title"] is not None
+
+
+class TestWriteResult:
+
+    def _make_result(self, **overrides):
+        """Minimal per-document result dict (data.md Section 1.1)."""
+        base = {
+            "status": "success",
+            "result": {"doc_type": "regulation"},
+            "error": None,
+            "processed_at": "2026-03-01T12:00:00Z",
+            "config_hash": "abc123",
+            "model": "openai/gpt-4o-mini",
+            "tokens": {"input": 100, "output": 50},
+            "duration_ms": 500,
+            "retries": 0,
+        }
+        base.update(overrides)
+        return base
+
+    def test_basic_write(self, test_db):
+        doc_id = test_db["docs"].insert_one({"title": "A"}).inserted_id
+        client = DocumentClient(test_db, "docs")
+        result = self._make_result()
+
+        client.write_result(str(doc_id), "cls", "run_1", result)
+
+        doc = test_db["docs"].find_one({"_id": doc_id})
+        assert doc["_analysis"]["cls"]["run_1"]["status"] == "success"
+        assert doc["_analysis"]["cls"]["run_1"]["config_hash"] == "abc123"
+        assert doc["title"] == "A"  # original data untouched
+
+    def test_write_with_runs_to_unset(self, test_db):
+        doc_id = test_db["docs"].insert_one({
+            "title": "A",
+            "_analysis": {
+                "cls": {
+                    "run_1": {"status": "success", "config_hash": "old1"},
+                    "run_2": {"status": "success", "config_hash": "old2"},
+                }
+            },
+        }).inserted_id
+        client = DocumentClient(test_db, "docs")
+        result = self._make_result(config_hash="new_hash")
+
+        client.write_result(
+            str(doc_id), "cls", "run_3", result, runs_to_unset=["run_1"]
+        )
+
+        doc = test_db["docs"].find_one({"_id": doc_id})
+        assert "run_1" not in doc["_analysis"]["cls"]  # unset
+        assert "run_2" in doc["_analysis"]["cls"]  # kept
+        assert doc["_analysis"]["cls"]["run_3"]["config_hash"] == "new_hash"
+
+    def test_write_preserves_other_analysis_keys(self, test_db):
+        doc_id = test_db["docs"].insert_one({
+            "_analysis": {
+                "other_key": {"run_1": {"status": "success"}},
+            },
+        }).inserted_id
+        client = DocumentClient(test_db, "docs")
+        result = self._make_result()
+
+        client.write_result(str(doc_id), "cls", "run_1", result)
+
+        doc = test_db["docs"].find_one({"_id": doc_id})
+        assert doc["_analysis"]["other_key"]["run_1"]["status"] == "success"
+        assert doc["_analysis"]["cls"]["run_1"]["status"] == "success"
+
+    def test_write_error_result(self, test_db):
+        doc_id = test_db["docs"].insert_one({"title": "A"}).inserted_id
+        client = DocumentClient(test_db, "docs")
+        result = self._make_result(
+            status="error",
+            result=None,
+            error={
+                "type": "timeout",
+                "message": "Request timed out",
+                "retriable": True,
+                "attempts": 4,
+            },
+        )
+
+        client.write_result(str(doc_id), "cls", "run_1", result)
+
+        doc = test_db["docs"].find_one({"_id": doc_id})
+        assert doc["_analysis"]["cls"]["run_1"]["status"] == "error"
+        assert doc["_analysis"]["cls"]["run_1"]["error"]["type"] == "timeout"

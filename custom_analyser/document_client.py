@@ -209,3 +209,26 @@ class DocumentClient:
                 Document(doc_id=str(doc["_id"]), source_fields=source_fields)
             )
         return documents
+
+    def write_result(
+        self,
+        doc_id: str,
+        analysis_key: str,
+        run_key: str,
+        result: dict,
+        runs_to_unset: list[str] | None = None,
+    ) -> None:
+        """Write a per-document result to the source document.
+
+        Single atomic update_one with $set for the new result and optional
+        $unset for old runs (version cap enforcement). The orchestrator
+        calculates which runs to unset.
+        """
+        update: dict[str, Any] = {
+            "$set": {f"_analysis.{analysis_key}.{run_key}": result}
+        }
+        if runs_to_unset:
+            update["$unset"] = {
+                f"_analysis.{analysis_key}.{run}": "" for run in runs_to_unset
+            }
+        self._collection.update_one({"_id": ObjectId(doc_id)}, update)
