@@ -9,7 +9,54 @@ from custom_analyser.llm_client import (
     FatalProviderError,
     LLMError,
     LLMResponse,
+    OpenAICompatibleProvider,
 )
+
+
+def _make_success_response(
+    content='{"result": "ok"}',
+    model="test-model",
+    prompt_tokens=100,
+    completion_tokens=50,
+):
+    """Build an OpenAI-format success HTTP response."""
+    return httpx.Response(
+        200,
+        json={
+            "choices": [
+                {
+                    "message": {"content": content},
+                    "finish_reason": "stop",
+                }
+            ],
+            "usage": {
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+            },
+            "model": model,
+        },
+    )
+
+
+def _make_provider(handler, **overrides):
+    """Create an OpenAICompatibleProvider with a mock HTTP transport.
+
+    Default settings: non-reasoning openai provider, no max_tokens.
+    Override any constructor arg via keyword arguments.
+    """
+    defaults = {
+        "api_key": "test-key",
+        "base_url": "https://api.test.com/v1",
+        "timeout_seconds": 30,
+        "model_id": "test-model",
+        "temperature": 0.0,
+        "max_tokens": None,
+        "reasoning_effort": None,
+        "provider": "openai",
+    }
+    defaults.update(overrides)
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    return OpenAICompatibleProvider(**defaults, http_client=client)
 
 
 class TestDataTypes:
@@ -40,3 +87,40 @@ class TestDataTypes:
         e = FatalProviderError("auth failed")
         assert e.message == "auth failed"
         assert isinstance(e, Exception)
+
+
+class TestSendHappyPath:
+    """Successful request/response cycle through send()."""
+
+    def test_successful_response_returns_llm_response(self):
+        provider = _make_provider(lambda r: _make_success_response())
+        result = provider.send("test prompt")
+
+        assert isinstance(result, LLMResponse)
+        assert result.content == '{"result": "ok"}'
+        assert result.finish_reason == "stop"
+        assert result.input_tokens == 100
+        assert result.output_tokens == 50
+        assert result.model == "test-model"
+
+    def test_request_sent_correctly(self):
+        captured = []
+
+        def handler(request):
+            captured.append(request)
+            return _make_success_response()
+
+        provider = _make_provider(handler)
+        provider.send("analyse this document")
+
+        req = captured[0]
+        assert req.url.path == "/v1/chat/completions"
+        assert req.headers["authorization"] == "Bearer test-key"
+        body = json.loads(req.content)
+        assert body["model"] == "test-model"
+        assert body["messages"] == [{"role": "user", "content": "analyse this document"}]
+        assert body["response_format"] == {"type": "json_object"}
+
+    def test_close_does_not_raise(self):
+        provider = _make_provider(lambda r: _make_success_response())
+        provider.close()  # Should not raise

@@ -54,3 +54,86 @@ class LLMProvider(Protocol):
     """Contract for LLM provider implementations. See architecture.md 2.1."""
 
     def send(self, prompt: str) -> LLMResponse: ...
+
+
+class OpenAICompatibleProvider:
+    """OpenAI-compatible LLM provider. Covers OpenAI and OpenRouter APIs.
+
+    See architecture.md Section 2.1 for provider-specific parameter mapping.
+    Accepts an optional http_client for test injection via MockTransport.
+    """
+
+    def __init__(
+        self,
+        *,
+        api_key: str,
+        base_url: str,
+        timeout_seconds: int,
+        model_id: str,
+        temperature: float,
+        max_tokens: int | None,
+        reasoning_effort: str | None,
+        provider: str,
+        http_client: httpx.Client | None = None,
+    ):
+        self._api_key = api_key
+        self._base_url = base_url
+        self._model_id = model_id
+        self._temperature = temperature
+        self._max_tokens = max_tokens
+        self._reasoning_effort = reasoning_effort
+        self._provider = provider
+        if http_client is not None:
+            self._client = http_client
+        else:
+            self._client = httpx.Client(
+                timeout=httpx.Timeout(connect=5.0, read=float(timeout_seconds))
+            )
+
+    def send(self, prompt: str) -> LLMResponse:
+        """Send a prompt to the LLM and return the response.
+
+        Raises:
+            LLMError: On retriable per-document failures.
+            FatalProviderError: On immediately fatal conditions (401/403).
+        """
+        body = self._build_request_body(prompt)
+        response = self._client.post(
+            f"{self._base_url}/chat/completions",
+            json=body,
+            headers={"Authorization": f"Bearer {self._api_key}"},
+        )
+        if response.status_code == 200:
+            return self._parse_http_response(response)
+        raise self._classify_error(response)
+
+    def close(self) -> None:
+        """Close the underlying HTTP client."""
+        self._client.close()
+
+    def _build_request_body(self, prompt: str) -> dict:
+        """Build request payload. Minimal version — parameter mapping in Task 3."""
+        return {
+            "model": self._model_id,
+            "messages": [{"role": "user", "content": prompt}],
+            "response_format": {"type": "json_object"},
+        }
+
+    def _parse_http_response(self, response: httpx.Response) -> LLMResponse:
+        """Extract LLM fields from a successful OpenAI-format JSON response."""
+        data = response.json()
+        choice = data["choices"][0]
+        usage = data["usage"]
+        return LLMResponse(
+            content=choice["message"]["content"],
+            finish_reason=choice["finish_reason"],
+            input_tokens=usage["prompt_tokens"],
+            output_tokens=usage["completion_tokens"],
+            model=data["model"],
+        )
+
+    def _classify_error(self, response: httpx.Response) -> LLMError | FatalProviderError:
+        """Stub — proper error classification added in Task 4."""
+        return LLMError(
+            "stub_error", retriable=False, message="Not yet implemented"
+        )
