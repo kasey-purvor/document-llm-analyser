@@ -1,5 +1,6 @@
 """LLM API communication — provider protocol, OpenAI-compatible implementation."""
 
+import os
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -87,7 +88,12 @@ class OpenAICompatibleProvider:
             self._client = http_client
         else:
             self._client = httpx.Client(
-                timeout=httpx.Timeout(connect=5.0, read=float(timeout_seconds))
+                timeout=httpx.Timeout(
+                    connect=5.0,
+                    read=float(timeout_seconds),
+                    write=5.0,
+                    pool=5.0,
+                )
             )
 
     def send(self, prompt: str) -> LLMResponse:
@@ -207,3 +213,41 @@ class OpenAICompatibleProvider:
             retriable=True,
             message=f"API error (HTTP {status}): {body_text[:200]}",
         )
+
+
+# Provider default base URLs (applied when config.api.base_url is null)
+_PROVIDER_BASE_URLS = {
+    "openrouter": "https://openrouter.ai/api/v1",
+    "openai": "https://api.openai.com/v1",
+}
+
+
+def create_provider(config) -> LLMProvider:
+    """Create an LLM provider from config.
+
+    Resolves the API key from the environment variable, applies
+    provider-specific default base URLs, and returns a configured
+    OpenAICompatibleProvider.
+
+    Args:
+        config: A validated Config object.
+
+    Raises:
+        KeyError: If the API key environment variable is not set.
+    """
+    api_key = os.environ[config.api.api_key_env_var]
+
+    base_url = config.api.base_url
+    if base_url is None:
+        base_url = _PROVIDER_BASE_URLS.get(config.api.provider, "")
+
+    return OpenAICompatibleProvider(
+        api_key=api_key,
+        base_url=base_url,
+        timeout_seconds=config.api.timeout_seconds,
+        model_id=config.llm.model_id,
+        temperature=config.llm.temperature,
+        max_tokens=config.llm.max_tokens,
+        reasoning_effort=config.llm.reasoning_effort,
+        provider=config.api.provider,
+    )

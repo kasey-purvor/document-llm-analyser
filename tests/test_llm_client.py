@@ -5,11 +5,13 @@ import json
 import httpx
 import pytest
 
+from custom_analyser.config import Config
 from custom_analyser.llm_client import (
     FatalProviderError,
     LLMError,
     LLMResponse,
     OpenAICompatibleProvider,
+    create_provider,
 )
 
 
@@ -242,3 +244,51 @@ class TestErrorClassification:
             provider.send("test")
         assert exc_info.value.error_type == "api_error"
         assert exc_info.value.retriable is True
+
+
+class TestCreateProvider:
+    """Factory creates provider with correct settings from config."""
+
+    def _make_config(self, **api_overrides):
+        """Build a minimal Config with optional API setting overrides."""
+        config_dict = {
+            "analysis_key": "test",
+            "database": {
+                "connection_env_var": "MONGO_URI",
+                "name": "testdb",
+                "collection": "docs",
+            },
+            "fields": ["title"],
+            "prompt": "test prompt",
+            "llm": {"model_id": "test-model"},
+            "api": {
+                "provider": "openai",
+                "api_key_env_var": "TEST_KEY",
+                **api_overrides,
+            },
+        }
+        return Config.model_validate(config_dict)
+
+    def test_openrouter_default_base_url(self, monkeypatch):
+        monkeypatch.setenv("TEST_KEY", "sk-test")
+        provider = create_provider(self._make_config(provider="openrouter"))
+        assert isinstance(provider, OpenAICompatibleProvider)
+        assert provider._base_url == "https://openrouter.ai/api/v1"
+
+    def test_openai_default_base_url(self, monkeypatch):
+        monkeypatch.setenv("TEST_KEY", "sk-test")
+        provider = create_provider(self._make_config(provider="openai"))
+        assert provider._base_url == "https://api.openai.com/v1"
+
+    def test_custom_base_url_overrides_default(self, monkeypatch):
+        monkeypatch.setenv("TEST_KEY", "sk-test")
+        provider = create_provider(
+            self._make_config(base_url="https://custom.api.com/v1")
+        )
+        assert provider._base_url == "https://custom.api.com/v1"
+
+    def test_missing_env_var_raises_key_error(self, monkeypatch):
+        monkeypatch.delenv("MISSING_KEY", raising=False)
+        config = self._make_config(api_key_env_var="MISSING_KEY")
+        with pytest.raises(KeyError):
+            create_provider(config)
