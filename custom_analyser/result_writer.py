@@ -1,5 +1,7 @@
 """Disk output — atomic per-document writes, config snapshots, aggregation."""
 
+import json
+import os
 from pathlib import Path
 
 
@@ -32,3 +34,20 @@ class ResultWriter:
         config_path = self._run_dir / "config.yaml"
         config_path.write_text(config_yaml)
         return self._run_dir
+
+    def write_result(self, doc_id: str, result: dict) -> None:
+        """Atomically write a per-document result to disk.
+
+        Write to .tmp -> fsync -> os.rename(). Ensures no partial files on crash.
+        See architecture.md Section 6 (Atomic disk writes).
+        """
+        final_path = self._run_dir / "results" / f"{doc_id}.json"
+        tmp_path = final_path.with_suffix(".json.tmp")
+        data = json.dumps(result, indent=2)
+        fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC)
+        try:
+            os.write(fd, data.encode())
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.rename(str(tmp_path), str(final_path))
