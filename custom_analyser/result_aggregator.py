@@ -3,6 +3,55 @@
 from typing import Any
 
 
+def _cross_tab(results: list[dict], row_field: str, column_field: str) -> dict:
+    """Cross-tabulate two fields into a matrix of counts."""
+    matrix: dict[str, dict[str, int]] = {}
+    for result in results:
+        row = result.get(row_field)
+        col = result.get(column_field)
+        if row is None or col is None:
+            continue
+        row_key = str(row)
+        col_key = str(col)
+        matrix.setdefault(row_key, {})
+        matrix[row_key][col_key] = matrix[row_key].get(col_key, 0) + 1
+    return matrix
+
+
+def _flatten_count(results: list[dict], field: str) -> dict:
+    """Flatten array values across all results and count occurrences."""
+    counts: dict[str, int] = {}
+    for result in results:
+        values = result.get(field)
+        if not isinstance(values, list):
+            continue
+        for v in values:
+            key = str(v)
+            counts[key] = counts.get(key, 0) + 1
+    return counts
+
+
+def _group_stats(results: list[dict], group_by: str, stat_field: str) -> dict:
+    """Min/max/mean of a numeric field grouped by a categorical field."""
+    groups: dict[str, list[float]] = {}
+    for result in results:
+        group = result.get(group_by)
+        value = result.get(stat_field)
+        if group is None or not isinstance(value, (int, float)) or isinstance(value, bool):
+            continue
+        key = str(group)
+        groups.setdefault(key, []).append(value)
+
+    stats: dict[str, dict[str, float]] = {}
+    for key, values in groups.items():
+        stats[key] = {
+            "min": min(values),
+            "max": max(values),
+            "mean": round(sum(values) / len(values), 2),
+        }
+    return stats
+
+
 def aggregate(
     results: list[dict],
     run_number: int,
@@ -64,6 +113,17 @@ def aggregate(
                 value_counts[field] = counts
 
     custom = None
+    if custom_aggregations:
+        custom = {}
+        for agg in custom_aggregations:
+            agg_type = agg["type"]
+            name = agg["name"]
+            if agg_type == "cross_tab":
+                custom[name] = _cross_tab(results, agg["row_field"], agg["column_field"])
+            elif agg_type == "flatten_count":
+                custom[name] = _flatten_count(results, agg["field"])
+            elif agg_type == "group_stats":
+                custom[name] = _group_stats(results, agg["group_by"], agg["stat_field"])
 
     return {
         "run_number": run_number,

@@ -93,3 +93,94 @@ class TestAutoAggregation:
         result = aggregate(results=results, run_number=1, total_count=3, error_count=0)
 
         assert "is_valid" not in result["numeric_stats"]
+
+
+class TestCustomAggregations:
+    """User-defined custom aggregation types."""
+
+    def test_cross_tab(self):
+        results = [
+            {"doc_type": "regulation", "jurisdiction": "UK"},
+            {"doc_type": "regulation", "jurisdiction": "US"},
+            {"doc_type": "regulation", "jurisdiction": "UK"},
+            {"doc_type": "statute", "jurisdiction": "UK"},
+        ]
+        aggregations = [
+            {"name": "type_by_jurisdiction", "type": "cross_tab", "row_field": "doc_type", "column_field": "jurisdiction"},
+        ]
+        result = aggregate(
+            results=results, run_number=1, total_count=4, error_count=0,
+            custom_aggregations=aggregations,
+        )
+
+        custom = result["custom"]
+        assert custom is not None
+        cross = custom["type_by_jurisdiction"]
+        assert cross == {
+            "regulation": {"UK": 2, "US": 1},
+            "statute": {"UK": 1},
+        }
+
+    def test_flatten_count(self):
+        results = [
+            {"cross_references": ["Act A", "Act B"]},
+            {"cross_references": ["Act B", "Act C"]},
+            {"cross_references": ["Act A"]},
+        ]
+        aggregations = [
+            {"name": "all_cross_refs", "type": "flatten_count", "field": "cross_references"},
+        ]
+        result = aggregate(
+            results=results, run_number=1, total_count=3, error_count=0,
+            custom_aggregations=aggregations,
+        )
+
+        custom = result["custom"]
+        assert custom["all_cross_refs"] == {"Act A": 2, "Act B": 2, "Act C": 1}
+
+    def test_group_stats(self):
+        results = [
+            {"doc_type": "regulation", "confidence": 0.9},
+            {"doc_type": "regulation", "confidence": 0.8},
+            {"doc_type": "statute", "confidence": 0.7},
+            {"doc_type": "statute", "confidence": 0.6},
+            {"doc_type": "statute", "confidence": 0.5},
+        ]
+        aggregations = [
+            {"name": "conf_by_type", "type": "group_stats", "group_by": "doc_type", "stat_field": "confidence"},
+        ]
+        result = aggregate(
+            results=results, run_number=1, total_count=5, error_count=0,
+            custom_aggregations=aggregations,
+        )
+
+        stats = result["custom"]["conf_by_type"]
+        assert stats["regulation"] == {"min": 0.8, "max": 0.9, "mean": 0.85}
+        assert stats["statute"] == {"min": 0.5, "max": 0.7, "mean": 0.6}
+
+    def test_cross_tab_skips_docs_with_missing_fields(self):
+        results = [
+            {"doc_type": "regulation", "jurisdiction": "UK"},
+            {"doc_type": "statute"},  # no jurisdiction
+            {"jurisdiction": "US"},   # no doc_type
+        ]
+        aggregations = [
+            {"name": "crosstab", "type": "cross_tab", "row_field": "doc_type", "column_field": "jurisdiction"},
+        ]
+        result = aggregate(
+            results=results, run_number=1, total_count=3, error_count=0,
+            custom_aggregations=aggregations,
+        )
+
+        # Only the first doc has both fields
+        assert result["custom"]["crosstab"] == {"regulation": {"UK": 1}}
+
+    def test_no_custom_aggregations(self):
+        result = aggregate(
+            results=[{"doc_type": "regulation"}],
+            run_number=1,
+            total_count=1,
+            error_count=0,
+            custom_aggregations=None,
+        )
+        assert result["custom"] is None
