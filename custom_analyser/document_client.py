@@ -168,3 +168,44 @@ class DocumentClient:
             )
             result[doc_id] = status
         return result
+
+    def fetch_documents(
+        self,
+        query: dict,
+        fields: list[str],
+        limit: int = 0,
+        random_sample: bool = False,
+        skip_doc_ids: list[str] | None = None,
+    ) -> list[Document]:
+        """Fetch documents and extract configured fields.
+
+        Normal mode: find() with optional limit. Random mode: aggregate with
+        $sample. skip_doc_ids excludes already-successful documents on resume.
+        """
+        effective_query = dict(query)
+        if skip_doc_ids:
+            effective_query["_id"] = {
+                "$nin": [ObjectId(doc_id) for doc_id in skip_doc_ids]
+            }
+
+        projection = {field: 1 for field in fields}
+
+        if random_sample:
+            pipeline: list[dict] = [
+                {"$match": effective_query},
+                {"$sample": {"size": limit}},
+                {"$project": {**projection, "_id": 1}},
+            ]
+            cursor = self._collection.aggregate(pipeline)
+        else:
+            cursor = self._collection.find(effective_query, projection)
+            if limit > 0:
+                cursor = cursor.limit(limit)
+
+        documents = []
+        for doc in cursor:
+            source_fields = {field: _extract_field(doc, field) for field in fields}
+            documents.append(
+                Document(doc_id=str(doc["_id"]), source_fields=source_fields)
+            )
+        return documents

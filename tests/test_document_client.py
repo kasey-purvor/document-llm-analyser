@@ -2,7 +2,7 @@
 
 from bson import ObjectId
 
-from custom_analyser.document_client import DocumentClient, FieldCoverage, _extract_field
+from custom_analyser.document_client import Document, DocumentClient, FieldCoverage, _extract_field
 
 
 def test_mongo_fixture_smoke(test_db):
@@ -270,3 +270,80 @@ class TestGetResumeStatuses:
         client = DocumentClient(test_db, "empty")
         statuses = client.get_resume_statuses("cls", "run_1", {})
         assert statuses == {}
+
+
+class TestFetchDocuments:
+
+    def test_basic_fetch_with_extraction(self, test_db):
+        test_db["docs"].insert_many([
+            {"title": "A", "content": "...", "extra": "ignored"},
+            {"title": "B", "content": "...", "extra": "ignored"},
+        ])
+        client = DocumentClient(test_db, "docs")
+        docs = client.fetch_documents({}, ["title", "content"])
+
+        assert len(docs) == 2
+        for doc in docs:
+            assert isinstance(doc, Document)
+            assert "title" in doc.source_fields
+            assert "content" in doc.source_fields
+            assert "extra" not in doc.source_fields
+            assert len(doc.doc_id) == 24  # ObjectId hex string
+
+    def test_dot_notation_extraction(self, test_db):
+        test_db["docs"].insert_one({"metadata": {"jurisdiction": "UK"}, "title": "A"})
+        client = DocumentClient(test_db, "docs")
+        docs = client.fetch_documents({}, ["title", "metadata.jurisdiction"])
+
+        assert docs[0].source_fields["title"] == "A"
+        assert docs[0].source_fields["metadata.jurisdiction"] == "UK"
+
+    def test_missing_field_extracted_as_none(self, test_db):
+        test_db["docs"].insert_one({"title": "A"})
+        client = DocumentClient(test_db, "docs")
+        docs = client.fetch_documents({}, ["title", "content"])
+
+        assert docs[0].source_fields["title"] == "A"
+        assert docs[0].source_fields["content"] is None
+
+    def test_with_limit(self, test_db):
+        test_db["docs"].insert_many([{"title": str(i)} for i in range(10)])
+        client = DocumentClient(test_db, "docs")
+        docs = client.fetch_documents({}, ["title"], limit=3)
+        assert len(docs) == 3
+
+    def test_with_query(self, test_db):
+        test_db["docs"].insert_many([
+            {"title": "A", "status": "active"},
+            {"title": "B", "status": "archived"},
+        ])
+        client = DocumentClient(test_db, "docs")
+        docs = client.fetch_documents({"status": "active"}, ["title"])
+
+        assert len(docs) == 1
+        assert docs[0].source_fields["title"] == "A"
+
+    def test_with_skip_doc_ids(self, test_db):
+        test_db["docs"].insert_many([
+            {"_id": ObjectId("000000000000000000000001"), "title": "A"},
+            {"_id": ObjectId("000000000000000000000002"), "title": "B"},
+            {"_id": ObjectId("000000000000000000000003"), "title": "C"},
+        ])
+        client = DocumentClient(test_db, "docs")
+        docs = client.fetch_documents(
+            {}, ["title"],
+            skip_doc_ids=["000000000000000000000001", "000000000000000000000003"],
+        )
+
+        assert len(docs) == 1
+        assert docs[0].source_fields["title"] == "B"
+
+    def test_random_sample(self, test_db):
+        test_db["docs"].insert_many([{"title": str(i)} for i in range(20)])
+        client = DocumentClient(test_db, "docs")
+        docs = client.fetch_documents({}, ["title"], limit=5, random_sample=True)
+
+        assert len(docs) == 5
+        # All docs should have valid extracted fields
+        for doc in docs:
+            assert doc.source_fields["title"] is not None
