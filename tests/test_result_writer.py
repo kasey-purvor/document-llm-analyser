@@ -84,3 +84,28 @@ class TestWriteResult:
         loaded = json.loads(result_path.read_text())
         assert loaded["status"] == "error"
         assert loaded["error"]["type"] == "timeout"
+
+
+class TestWriteAggregation:
+    """Post-processing aggregation output."""
+
+    def test_writes_aggregation_json(self, tmp_path):
+        writer = ResultWriter("test_key", run_number=1, base_dir=tmp_path)
+        writer.setup_run_directory("config: test\n")
+
+        aggregation = {
+            "run_number": 1,
+            "document_count": 90,
+            "success_count": 89,
+            "error_count": 1,
+            "field_discovery": {"doc_type": {"count": 89, "percentage": 100.0}},
+            "value_counts": {"doc_type": {"regulation": 45, "statute": 25}},
+            "numeric_stats": {"confidence": {"min": 0.65, "max": 0.98, "mean": 0.87}},
+            "custom": None,
+        }
+        writer.write_aggregation(aggregation)
+
+        agg_path = tmp_path / "output" / "test_key" / "run_1" / "aggregation.json"
+        assert agg_path.exists()
+        loaded = json.loads(agg_path.read_text())
+        assert loaded == aggregation

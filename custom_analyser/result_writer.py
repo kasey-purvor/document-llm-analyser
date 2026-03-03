@@ -51,3 +51,12 @@ class ResultWriter:
         finally:
             os.close(fd)
         os.rename(str(tmp_path), str(final_path))
+
+    def write_aggregation(self, aggregation: dict) -> None:
+        """Write the aggregation summary to disk.
+
+        Plain write (not atomic) — this is a one-shot post-processing step,
+        not crash-recovery critical.
+        """
+        agg_path = self._run_dir / "aggregation.json"
+        agg_path.write_text(json.dumps(aggregation, indent=2))
