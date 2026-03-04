@@ -493,3 +493,150 @@ class TestThinWrappers:
             assert orch.get_run_metadata(99) is None
         finally:
             orch.close()
+
+
+class TestRunHappyPath:
+    """run() processes documents and writes results to MongoDB + disk."""
+
+    def test_single_document_success(self, test_db, tmp_path, monkeypatch):
+        config = _minimal_config(test_db.name, pricing={
+            "input_per_million": 3.0,
+            "output_per_million": 15.0,
+        })
+        monkeypatch.setenv("TEST_MONGO_URI", "mongodb://localhost:27017")
+        handler = _make_handler([_ok_response_body()])
+        _patch_provider(monkeypatch, config, handler)
+
+        doc_ids = _insert_docs(test_db, "test_docs", [
+            {"title": "Test Document"},
+        ])
+
+        orch = Orchestrator(config, "# test config yaml", base_dir=tmp_path)
+        try:
+            run_result, agg = orch.run(run_number=1)
+
+            # RunResult
+            assert run_result.run_number == 1
+            assert run_result.success_count == 1
+            assert run_result.error_count == 0
+            assert run_result.skipped_count == 0
+            assert run_result.total_tokens["input"] == 100
+            assert run_result.total_tokens["output"] == 50
+            assert run_result.total_cost > 0
+
+            # MongoDB result
+            doc = test_db["test_docs"].find_one({"_id": ObjectId(doc_ids[0])})
+            result = doc["_analysis"]["test-analysis"]["run_1"]
+            assert result["status"] == "success"
+            assert result["result"] == {"doc_type": "regulation"}
+            assert result["config_hash"] == config.analysis_hash()
+            assert result["tokens"] == {"input": 100, "output": 50}
+            assert result["retries"] == 0
+
+            # Disk result
+            result_file = (
+                tmp_path / "output" / "test-analysis" / "run_1"
+                / "results" / f"{doc_ids[0]}.json"
+            )
+            assert result_file.exists()
+            disk_result = json.loads(result_file.read_text())
+            assert disk_result["doc_id"] == doc_ids[0]
+            assert disk_result["status"] == "success"
+            assert disk_result["source_fields"] == {"title": "Test Document"}
+            assert "full_prompt" in disk_result
+
+            # Config snapshot on disk
+            config_file = tmp_path / "output" / "test-analysis" / "run_1" / "config.yaml"
+            assert config_file.exists()
+            assert config_file.read_text() == "# test config yaml"
+
+            # Audit record
+            audit = test_db["_analysis_runs"].find_one({
+                "analysis_key": "test-analysis", "run_number": 1,
+            })
+            assert audit["status"] == "completed"
+            assert audit["counts"]["success"] == 1
+            assert audit["config_hash"] == config.analysis_hash()
+
+            # Aggregation
+            assert agg is not None
+            assert agg["success_count"] == 1
+            agg_file = tmp_path / "output" / "test-analysis" / "run_1" / "aggregation.json"
+            assert agg_file.exists()
+        finally:
+            orch.close()
+
+    def test_progress_callback(self, test_db, tmp_path, monkeypatch):
+        config = _minimal_config(test_db.name)
+        monkeypatch.setenv("TEST_MONGO_URI", "mongodb://localhost:27017")
+        handler = _make_handler([_ok_response_body()])
+        _patch_provider(monkeypatch, config, handler)
+        _insert_docs(test_db, "test_docs", [{"title": "Doc A"}])
+
+        events = []
+        orch = Orchestrator(config, "# test", base_dir=tmp_path)
+        try:
+            orch.run(run_number=1, on_progress=events.append)
+            assert len(events) == 1
+            assert events[0].status == "success"
+            assert events[0].sequence_number == 1
+            assert events[0].duration_ms >= 0
+        finally:
+            orch.close()
+
+    def test_multiple_documents(self, test_db, tmp_path, monkeypatch):
+        config = _minimal_config(test_db.name)
+        monkeypatch.setenv("TEST_MONGO_URI", "mongodb://localhost:27017")
+        handler = _make_handler([
+            _ok_response_body('{"type": "A"}'),
+            _ok_response_body('{"type": "B"}'),
+            _ok_response_body('{"type": "C"}'),
+        ])
+        _patch_provider(monkeypatch, config, handler)
+        doc_ids = _insert_docs(test_db, "test_docs", [
+            {"title": "Doc 1"},
+            {"title": "Doc 2"},
+            {"title": "Doc 3"},
+        ])
+
+        events = []
+        orch = Orchestrator(config, "# test", base_dir=tmp_path)
+        try:
+            run_result, agg = orch.run(run_number=1, on_progress=events.append)
+            assert run_result.success_count == 3
+            assert len(events) == 3
+            # All docs written to MongoDB
+            for doc_id in doc_ids:
+                doc = test_db["test_docs"].find_one({"_id": ObjectId(doc_id)})
+                assert "run_1" in doc["_analysis"]["test-analysis"]
+            # All docs written to disk
+            results_dir = tmp_path / "output" / "test-analysis" / "run_1" / "results"
+            assert len(list(results_dir.glob("*.json"))) == 3
+            # Sequence numbers assigned (1-indexed, completion order)
+            seq_nums = sorted(e.sequence_number for e in events)
+            assert seq_nums == [1, 2, 3]
+        finally:
+            orch.close()
+
+    def test_skip_doc_ids(self, test_db, tmp_path, monkeypatch):
+        """Documents in skip_doc_ids are not fetched or processed."""
+        config = _minimal_config(test_db.name)
+        monkeypatch.setenv("TEST_MONGO_URI", "mongodb://localhost:27017")
+        handler = _make_handler([_ok_response_body()])
+        _patch_provider(monkeypatch, config, handler)
+        doc_ids = _insert_docs(test_db, "test_docs", [
+            {"title": "Already done"},
+            {"title": "Needs processing"},
+        ])
+
+        orch = Orchestrator(config, "# test", base_dir=tmp_path)
+        try:
+            run_result, _ = orch.run(
+                run_number=1, skip_doc_ids={doc_ids[0]},
+            )
+            assert run_result.success_count == 1
+            assert run_result.skipped_count == 1
+            # Only 1 LLM call made
+            assert len(handler.calls) == 1
+        finally:
+            orch.close()
