@@ -95,3 +95,65 @@ def _write_config(config_dict, tmp_path):
     with open(config_path, "w") as f:
         yaml.dump(config_dict, f)
     return config_path
+
+
+# ---------------------------------------------------------------------------
+# Scenario 1: Happy path (full run)
+# ---------------------------------------------------------------------------
+
+def test_happy_path(test_db, tmp_path, monkeypatch):
+    """Full run: 3 documents classified, results verified in MongoDB + disk."""
+    # --- Setup ---
+    monkeypatch.setenv("TEST_MONGO_URI", "mongodb://localhost:27017")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("builtins.input", lambda _: "y")
+
+    analysis_key = "e2e-happy"
+    collection_name = "docs"
+    docs = _test_docs()
+    insert_result = test_db[collection_name].insert_many(docs)
+    doc_ids = [str(oid) for oid in insert_result.inserted_ids]
+
+    config = _base_config(test_db.name, collection_name, analysis_key)
+    config_path = _write_config(config, tmp_path)
+
+    # --- Run ---
+    main(["--config", str(config_path)])
+
+    # --- Verify MongoDB ---
+    for doc_id in doc_ids:
+        doc = test_db[collection_name].find_one({"_id": ObjectId(doc_id)})
+        run_data = doc["_analysis"][analysis_key]["run_1"]
+        assert run_data["status"] == "success"
+        assert run_data["result"]["doc_type"] in ("legal", "technical", "general")
+        assert isinstance(run_data["result"]["confidence"], (int, float))
+        assert run_data["config_hash"]
+        assert run_data["tokens"]["input"] > 0
+        assert run_data["tokens"]["output"] > 0
+
+    # --- Verify disk structure ---
+    run_dir = tmp_path / "output" / analysis_key / "run_1"
+    assert (run_dir / "config.yaml").exists()
+    assert (run_dir / "run.log").exists()
+    result_files = list((run_dir / "results").glob("*.json"))
+    assert len(result_files) == 3
+
+    # --- Verify per-document JSON files ---
+    for result_file in result_files:
+        data = json.loads(result_file.read_text())
+        assert data["status"] == "success"
+        assert data["source_fields"] is not None
+        assert data["full_prompt"] is not None
+        assert data["result"]["doc_type"] in ("legal", "technical", "general")
+        assert isinstance(data["result"]["confidence"], (int, float))
+
+    # --- Verify aggregation ---
+    agg = json.loads((run_dir / "aggregation.json").read_text())
+    assert agg["success_count"] == 3
+    assert agg["error_count"] == 0
+    assert "doc_type" in agg["field_discovery"]
+    assert "confidence" in agg["field_discovery"]
+    assert "doc_type" in agg["value_counts"]
+    # All doc_type values must be from the enum
+    for val in agg["value_counts"]["doc_type"]:
+        assert val in ("legal", "technical", "general")
