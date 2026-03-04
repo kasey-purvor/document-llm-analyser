@@ -216,6 +216,23 @@ class TestDetectExistingResults:
         info = client.detect_existing_results("cls", {"status": "archived"})
         assert info is None
 
+    def test_finds_highest_across_documents(self, test_db):
+        """Pipeline finds global max even when docs have different run subsets."""
+        test_db["docs"].insert_many([
+            {"_analysis": {"cls": {
+                "run_1": {"status": "success", "config_hash": "h1"},
+            }}},
+            {"_analysis": {"cls": {
+                "run_1": {"status": "success", "config_hash": "h1"},
+                "run_2": {"status": "success", "config_hash": "h2"},
+            }}},
+        ])
+        client = DocumentClient(test_db, "docs")
+        info = client.detect_existing_results("cls", {})
+
+        assert info.latest_run_number == 2
+        assert info.config_hash == "h2"
+
     def test_different_analysis_key_ignored(self, test_db):
         test_db["docs"].insert_one({
             "_analysis": {
@@ -335,6 +352,27 @@ class TestFetchDocuments:
             skip_doc_ids=["000000000000000000000001", "000000000000000000000003"],
         )
 
+        assert len(docs) == 1
+        assert docs[0].source_fields["title"] == "B"
+
+    def test_skip_doc_ids_preserves_id_filter(self, test_db):
+        """skip_doc_ids doesn't overwrite an existing _id filter in the query."""
+        test_db["docs"].insert_many([
+            {"_id": ObjectId("000000000000000000000001"), "title": "A"},
+            {"_id": ObjectId("000000000000000000000002"), "title": "B"},
+            {"_id": ObjectId("000000000000000000000003"), "title": "C"},
+        ])
+        client = DocumentClient(test_db, "docs")
+        # Query restricts to first two docs, skip_doc_ids excludes one of them
+        docs = client.fetch_documents(
+            {"_id": {"$in": [
+                ObjectId("000000000000000000000001"),
+                ObjectId("000000000000000000000002"),
+            ]}},
+            ["title"],
+            skip_doc_ids=["000000000000000000000001"],
+        )
+        # Should get only doc 2 (doc 1 skipped, doc 3 excluded by query)
         assert len(docs) == 1
         assert docs[0].source_fields["title"] == "B"
 

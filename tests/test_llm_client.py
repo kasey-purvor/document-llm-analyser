@@ -215,7 +215,7 @@ class TestErrorClassification:
         assert exc_info.value.error_type == "rate_limit"
         assert exc_info.value.retriable is True
 
-    @pytest.mark.parametrize("status_code", [401, 403])
+    @pytest.mark.parametrize("status_code", [401, 402, 403])
     def test_auth_error_raises_fatal_provider_error(self, status_code):
         provider = _make_provider(
             lambda r: httpx.Response(status_code, text="unauthorized")
@@ -239,6 +239,47 @@ class TestErrorClassification:
     def test_other_client_error_raises_retriable_api_error(self):
         provider = _make_provider(
             lambda r: httpx.Response(400, text='{"error": "bad request"}')
+        )
+        with pytest.raises(LLMError) as exc_info:
+            provider.send("test")
+        assert exc_info.value.error_type == "api_error"
+        assert exc_info.value.retriable is True
+
+    def test_connect_timeout_raises_retriable_timeout(self):
+        def handler(request):
+            raise httpx.ConnectTimeout("connection timed out")
+
+        provider = _make_provider(handler)
+        with pytest.raises(LLMError) as exc_info:
+            provider.send("test")
+        assert exc_info.value.error_type == "timeout"
+        assert exc_info.value.retriable is True
+
+    def test_transport_error_raises_retriable_api_error(self):
+        def handler(request):
+            raise httpx.ConnectError("DNS resolution failed")
+
+        provider = _make_provider(handler)
+        with pytest.raises(LLMError) as exc_info:
+            provider.send("test")
+        assert exc_info.value.error_type == "api_error"
+        assert exc_info.value.retriable is True
+
+    def test_malformed_200_body_raises_retriable_api_error(self):
+        provider = _make_provider(
+            lambda r: httpx.Response(200, json={"unexpected": "format"})
+        )
+        with pytest.raises(LLMError) as exc_info:
+            provider.send("test")
+        assert exc_info.value.error_type == "api_error"
+        assert exc_info.value.retriable is True
+
+    def test_empty_choices_raises_retriable_api_error(self):
+        provider = _make_provider(
+            lambda r: httpx.Response(
+                200,
+                json={"choices": [], "usage": {"prompt_tokens": 0, "completion_tokens": 0}, "model": "x"},
+            )
         )
         with pytest.raises(LLMError) as exc_info:
             provider.send("test")

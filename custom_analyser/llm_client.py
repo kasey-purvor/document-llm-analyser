@@ -40,7 +40,7 @@ class LLMError(Exception):
 
 
 class FatalProviderError(Exception):
-    """Immediately fatal condition (HTTP 401/403). Not caught by worker.
+    """Immediately fatal condition (HTTP 401/402/403). Not caught by worker.
 
     Attributes:
         message: Human-readable description.
@@ -101,7 +101,7 @@ class OpenAICompatibleProvider:
 
         Raises:
             LLMError: On retriable per-document failures.
-            FatalProviderError: On immediately fatal conditions (401/403).
+            FatalProviderError: On immediately fatal conditions (401/402/403).
         """
         body = self._build_request_body(prompt)
         try:
@@ -113,6 +113,12 @@ class OpenAICompatibleProvider:
         except httpx.TimeoutException:
             raise LLMError(
                 "timeout", retriable=True, message="Request timed out"
+            )
+        except httpx.TransportError as e:
+            raise LLMError(
+                "api_error",
+                retriable=True,
+                message=f"Transport error: {e}",
             )
 
         if response.status_code == 200:
@@ -157,17 +163,28 @@ class OpenAICompatibleProvider:
         return body
 
     def _parse_http_response(self, response: httpx.Response) -> LLMResponse:
-        """Extract LLM fields from a successful OpenAI-format JSON response."""
-        data = response.json()
-        choice = data["choices"][0]
-        usage = data["usage"]
-        return LLMResponse(
-            content=choice["message"]["content"],
-            finish_reason=choice["finish_reason"],
-            input_tokens=usage["prompt_tokens"],
-            output_tokens=usage["completion_tokens"],
-            model=data["model"],
-        )
+        """Extract LLM fields from a successful OpenAI-format JSON response.
+
+        Raises LLMError if the 200 body doesn't match expected structure
+        (missing keys, empty choices, etc.).
+        """
+        try:
+            data = response.json()
+            choice = data["choices"][0]
+            usage = data["usage"]
+            return LLMResponse(
+                content=choice["message"]["content"],
+                finish_reason=choice["finish_reason"],
+                input_tokens=usage["prompt_tokens"],
+                output_tokens=usage["completion_tokens"],
+                model=data["model"],
+            )
+        except (KeyError, IndexError, TypeError) as e:
+            raise LLMError(
+                "api_error",
+                retriable=True,
+                message=f"Malformed response body: {e}",
+            ) from e
 
     def _classify_error(self, response: httpx.Response) -> LLMError | FatalProviderError:
         """Map HTTP status codes and body content to error types.
@@ -176,7 +193,7 @@ class OpenAICompatibleProvider:
         """
         status = response.status_code
 
-        if status in (401, 403):
+        if status in (401, 402, 403):
             return FatalProviderError(
                 f"Authentication failed (HTTP {status})"
             )

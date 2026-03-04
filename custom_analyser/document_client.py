@@ -184,9 +184,11 @@ class DocumentClient:
         """
         effective_query = dict(query)
         if skip_doc_ids:
-            effective_query["_id"] = {
-                "$nin": [ObjectId(doc_id) for doc_id in skip_doc_ids]
-            }
+            nin_clause = {"_id": {"$nin": [ObjectId(doc_id) for doc_id in skip_doc_ids]}}
+            if "_id" in effective_query:
+                effective_query = {"$and": [effective_query, nin_clause]}
+            else:
+                effective_query.update(nin_clause)
 
         projection = {field: 1 for field in fields}
 
