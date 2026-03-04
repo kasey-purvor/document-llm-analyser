@@ -176,6 +176,8 @@ class TestDataContracts:
                 has_existing_results=False, latest_run_number=None,
                 config_changed=False, next_run_number=1,
             ),
+            sample_documents=[{"title": "Test"}],
+            sample_prompt="Classify this",
         )
         assert pr.document_count == 10
         assert "title" in pr.field_coverage
@@ -205,6 +207,7 @@ class TestDataContracts:
             total_duration_seconds=165.0,
             total_tokens={"input": 143500, "output": 18500},
             total_cost=0.45,
+            status="completed",
         )
         assert rr.success_count == 89
         assert rr.total_tokens["output"] == 18500
@@ -407,6 +410,33 @@ class TestPreflight:
         finally:
             orch.close()
 
+    def test_preflight_includes_samples(self, test_db, monkeypatch):
+        """preflight() populates sample_documents (up to 3) and sample_prompt."""
+        config = _minimal_config(test_db.name)
+        monkeypatch.setenv("TEST_MONGO_URI", "mongodb://localhost:27017")
+        _insert_docs(test_db, "test_docs", [
+            {"title": "Doc A"},
+            {"title": "Doc B"},
+            {"title": "Doc C"},
+            {"title": "Doc D"},
+        ])
+
+        orch = Orchestrator(config, "# test config")
+        try:
+            preflight = orch.preflight()
+            # sample_documents: list of dicts with extracted fields
+            assert isinstance(preflight.sample_documents, list)
+            assert 1 <= len(preflight.sample_documents) <= 3
+            for sample in preflight.sample_documents:
+                assert isinstance(sample, dict)
+                assert "title" in sample
+
+            # sample_prompt: one fully rendered prompt
+            assert isinstance(preflight.sample_prompt, str)
+            assert len(preflight.sample_prompt) > 0
+        finally:
+            orch.close()
+
 
 class TestThinWrappers:
     """Orchestrator exposes audit/document client methods without leaking internals."""
@@ -564,6 +594,21 @@ class TestRunHappyPath:
             assert agg["success_count"] == 1
             agg_file = tmp_path / "output" / "test-analysis" / "run_1" / "aggregation.json"
             assert agg_file.exists()
+        finally:
+            orch.close()
+
+    def test_run_result_has_status_completed(self, test_db, tmp_path, monkeypatch):
+        """run() returns RunResult with status='completed' on normal finish."""
+        config = _minimal_config(test_db.name)
+        monkeypatch.setenv("TEST_MONGO_URI", "mongodb://localhost:27017")
+        handler = _make_handler([_ok_response_body()])
+        _patch_provider(monkeypatch, config, handler)
+        _insert_docs(test_db, "test_docs", [{"title": "Doc A"}])
+
+        orch = Orchestrator(config, "# test", base_dir=tmp_path)
+        try:
+            run_result, _ = orch.run(1)
+            assert run_result.status == "completed"
         finally:
             orch.close()
 

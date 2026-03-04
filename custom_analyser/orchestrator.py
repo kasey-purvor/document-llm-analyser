@@ -64,6 +64,8 @@ class PreflightResult:
     field_coverage: dict[str, FieldCoverage]
     cost_estimate: CostEstimate
     version_status: VersionStatus
+    sample_documents: list[dict]
+    sample_prompt: str
 
 
 @dataclass
@@ -90,6 +92,7 @@ class RunResult:
     total_duration_seconds: float
     total_tokens: dict
     total_cost: float
+    status: str
 
 
 def _extract_fields_from_sample(document: dict, fields: list[str]) -> dict:
@@ -198,12 +201,18 @@ class Orchestrator:
 
         enc = tiktoken.get_encoding("cl100k_base")
         token_counts = []
-        for sample in samples:
+        sample_documents = []
+        sample_prompt = ""
+        for i, sample in enumerate(samples):
             source_fields = _extract_fields_from_sample(sample, config.fields)
             prompt = build_prompt(
                 config.prompt, source_fields, config.field_format, json_schema
             )
             token_counts.append(len(enc.encode(prompt)))
+            if i < 3:
+                sample_documents.append(source_fields)
+            if i == 0:
+                sample_prompt = prompt
 
         avg_input_tokens = (
             sum(token_counts) // len(token_counts) if token_counts else 0
@@ -248,6 +257,8 @@ class Orchestrator:
             field_coverage=field_coverage,
             cost_estimate=cost_estimate,
             version_status=version_status,
+            sample_documents=sample_documents,
+            sample_prompt=sample_prompt,
         )
 
     def get_resume_statuses(self, run_key: str) -> dict[str, str | None]:
@@ -676,4 +687,5 @@ class Orchestrator:
             total_duration_seconds=round(duration, 1),
             total_tokens=total_tokens,
             total_cost=total_cost,
+            status=run_status,
         ), aggregation
