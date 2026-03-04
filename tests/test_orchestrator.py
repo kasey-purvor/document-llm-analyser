@@ -1,0 +1,209 @@
+"""Tests for orchestrator — pipeline coordination."""
+
+import json
+import os
+import time
+from pathlib import Path
+from unittest.mock import MagicMock
+
+from bson import ObjectId
+import httpx
+import pytest
+
+from custom_analyser.config import Config
+from custom_analyser.llm_client import (
+    FatalProviderError,
+    LLMError,
+    LLMResponse,
+    OpenAICompatibleProvider,
+)
+from custom_analyser.orchestrator import (
+    CostEstimate,
+    Orchestrator,
+    PreflightResult,
+    ProgressEvent,
+    RunResult,
+    VersionStatus,
+)
+from custom_analyser.document_client import FieldCoverage
+
+
+# ---------------------------------------------------------------------------
+# Test helpers
+# ---------------------------------------------------------------------------
+
+def _minimal_config(db_name, **overrides):
+    """Create a minimal valid Config for orchestrator tests.
+
+    Accepts top-level key overrides. For nested changes, build
+    the full config dict inline in the test.
+    """
+    data = {
+        "analysis_key": "test-analysis",
+        "database": {
+            "connection_env_var": "TEST_MONGO_URI",
+            "name": db_name,
+            "collection": "test_docs",
+        },
+        "fields": ["title"],
+        "prompt": "Classify this document:\n{document}\n\nReturn JSON.",
+        "llm": {"model_id": "test-model"},
+        "api": {
+            "provider": "openrouter",
+            "api_key_env_var": "TEST_API_KEY",
+        },
+    }
+    data.update(overrides)
+    return Config.model_validate(data)
+
+
+def _ok_response_body(content='{"doc_type": "regulation"}', input_tokens=100, output_tokens=50):
+    """Build a (status_code, body) tuple for a successful LLM response."""
+    return (200, {
+        "choices": [{"message": {"content": content}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": input_tokens, "completion_tokens": output_tokens},
+        "model": "test-model",
+    })
+
+
+def _error_response_body(status, body=""):
+    """Build a (status_code, body) tuple for an error LLM response."""
+    return (status, {"error": {"message": body}})
+
+
+def _make_handler(responses):
+    """Create a MockTransport handler returning canned responses in order.
+
+    Args:
+        responses: list of (status_code, body_dict) tuples. When exhausted,
+            the last response is repeated.
+
+    Returns:
+        handler function. Has a `.calls` list recording httpx.Request objects.
+    """
+    calls = []
+    idx = [0]
+
+    def handler(request):
+        calls.append(request)
+        i = min(idx[0], len(responses) - 1)
+        idx[0] += 1
+        status, body = responses[i]
+        return httpx.Response(status, json=body)
+
+    handler.calls = calls
+    return handler
+
+
+def _patch_provider(monkeypatch, config, handler):
+    """Monkeypatch create_provider to inject a MockTransport-backed provider."""
+    mock_client = httpx.Client(transport=httpx.MockTransport(handler))
+    provider = OpenAICompatibleProvider(
+        api_key="test-key",
+        base_url="http://test-llm",
+        timeout_seconds=10,
+        model_id=config.llm.model_id,
+        temperature=config.llm.temperature,
+        max_tokens=config.llm.max_tokens,
+        reasoning_effort=config.llm.reasoning_effort,
+        provider=config.api.provider,
+        http_client=mock_client,
+    )
+    monkeypatch.setattr(
+        "custom_analyser.orchestrator.create_provider",
+        lambda cfg: provider,
+    )
+    return provider
+
+
+def _insert_docs(db, collection_name, docs):
+    """Insert documents into the test collection, return list of string IDs."""
+    result = db[collection_name].insert_many(docs)
+    return [str(oid) for oid in result.inserted_ids]
+
+
+class TestDataContracts:
+    """Orchestrator-level dataclasses exist with expected attributes."""
+
+    def test_cost_estimate(self):
+        ce = CostEstimate(
+            sample_size=50,
+            avg_input_tokens=1500,
+            estimated_output_tokens=500,
+            total_estimated_tokens=200_000,
+            estimated_cost=0.45,
+        )
+        assert ce.sample_size == 50
+        assert ce.avg_input_tokens == 1500
+        assert ce.estimated_output_tokens == 500
+        assert ce.total_estimated_tokens == 200_000
+        assert ce.estimated_cost == 0.45
+
+    def test_version_status_new(self):
+        vs = VersionStatus(
+            has_existing_results=False,
+            latest_run_number=None,
+            config_changed=False,
+            next_run_number=1,
+        )
+        assert vs.has_existing_results is False
+        assert vs.latest_run_number is None
+        assert vs.next_run_number == 1
+
+    def test_version_status_existing(self):
+        vs = VersionStatus(
+            has_existing_results=True,
+            latest_run_number=2,
+            config_changed=True,
+            next_run_number=3,
+        )
+        assert vs.has_existing_results is True
+        assert vs.latest_run_number == 2
+        assert vs.config_changed is True
+        assert vs.next_run_number == 3
+
+    def test_preflight_result(self):
+        fc = FieldCoverage(field="title", total_docs=10, docs_with_field=10, percentage=100.0)
+        pr = PreflightResult(
+            document_count=10,
+            field_coverage={"title": fc},
+            cost_estimate=CostEstimate(
+                sample_size=10, avg_input_tokens=100,
+                estimated_output_tokens=500, total_estimated_tokens=6000,
+                estimated_cost=0.01,
+            ),
+            version_status=VersionStatus(
+                has_existing_results=False, latest_run_number=None,
+                config_changed=False, next_run_number=1,
+            ),
+        )
+        assert pr.document_count == 10
+        assert "title" in pr.field_coverage
+        assert pr.cost_estimate.sample_size == 10
+
+    def test_progress_event(self):
+        pe = ProgressEvent(
+            doc_id="abc123",
+            status="success",
+            duration_ms=1100,
+            error_message=None,
+            tokens={"input": 100, "output": 50},
+            sequence_number=1,
+        )
+        assert pe.doc_id == "abc123"
+        assert pe.status == "success"
+        assert pe.error_message is None
+        assert pe.tokens["input"] == 100
+
+    def test_run_result(self):
+        rr = RunResult(
+            run_number=1,
+            success_count=89,
+            error_count=1,
+            skipped_count=10,
+            total_duration_seconds=165.0,
+            total_tokens={"input": 143500, "output": 18500},
+            total_cost=0.45,
+        )
+        assert rr.success_count == 89
+        assert rr.total_tokens["output"] == 18500
