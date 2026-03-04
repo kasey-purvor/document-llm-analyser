@@ -186,3 +186,78 @@ def test_dry_run(test_db, tmp_path, monkeypatch):
 
     # --- Verify no disk output ---
     assert not (tmp_path / "output").exists()
+
+
+# ---------------------------------------------------------------------------
+# Scenario 3: Resume
+# ---------------------------------------------------------------------------
+
+def test_resume(test_db, tmp_path, monkeypatch):
+    """Resume: skips already-successful docs, processes only new ones."""
+    # --- Setup ---
+    monkeypatch.setenv("TEST_MONGO_URI", "mongodb://localhost:27017")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("builtins.input", lambda _: "y")
+
+    analysis_key = "e2e-resume"
+    collection_name = "docs"
+
+    # --- Phase 1: Initial run with 3 docs ---
+    docs = _test_docs()
+    insert_result = test_db[collection_name].insert_many(docs)
+    phase1_ids = [str(oid) for oid in insert_result.inserted_ids]
+
+    config = _base_config(test_db.name, collection_name, analysis_key)
+    config_path = _write_config(config, tmp_path)
+
+    main(["--config", str(config_path)])
+
+    # Capture phase 1 timestamps for later comparison
+    phase1_timestamps = {}
+    for doc_id in phase1_ids:
+        doc = test_db[collection_name].find_one({"_id": ObjectId(doc_id)})
+        phase1_timestamps[doc_id] = doc["_analysis"][analysis_key]["run_1"]["processed_at"]
+
+    # --- Phase 2: Insert 2 more docs, resume ---
+    new_docs = [
+        {
+            "title": "Health and Safety Executive Report",
+            "category": "legislation",
+            "content": "Annual report on workplace safety compliance metrics.",
+        },
+        {
+            "title": "Database Migration Playbook",
+            "category": "technical",
+            "content": "Step-by-step guide for PostgreSQL to MongoDB migration.",
+        },
+    ]
+    insert_result2 = test_db[collection_name].insert_many(new_docs)
+    phase2_ids = [str(oid) for oid in insert_result2.inserted_ids]
+
+    main(["--config", str(config_path), "--resume"])
+
+    # --- Verify: original 3 docs unchanged ---
+    for doc_id in phase1_ids:
+        doc = test_db[collection_name].find_one({"_id": ObjectId(doc_id)})
+        run_data = doc["_analysis"][analysis_key]["run_1"]
+        assert run_data["processed_at"] == phase1_timestamps[doc_id]
+
+    # --- Verify: new 2 docs have results ---
+    for doc_id in phase2_ids:
+        doc = test_db[collection_name].find_one({"_id": ObjectId(doc_id)})
+        run_data = doc["_analysis"][analysis_key]["run_1"]
+        assert run_data["status"] == "success"
+        assert "doc_type" in run_data["result"]
+
+    # --- Verify disk: 5 JSON files total (3 from phase 1 + 2 from phase 2) ---
+    run_dir = tmp_path / "output" / analysis_key / "run_1"
+    result_files = list((run_dir / "results").glob("*.json"))
+    assert len(result_files) == 5
+
+    # --- Verify aggregation ---
+    # Note: aggregation covers only newly-processed docs (2), not all 5.
+    # Full re-aggregation was deferred in chunk 6 post-review.
+    agg = json.loads((run_dir / "aggregation.json").read_text())
+    assert agg["success_count"] == 2
+    assert agg["error_count"] == 0
+    assert agg["document_count"] == 5
