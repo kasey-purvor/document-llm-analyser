@@ -5,6 +5,15 @@ import sys
 import time
 from collections import deque
 from dataclasses import dataclass, field
+from pathlib import Path
+
+import pymongo.errors
+import yaml
+from pydantic import ValidationError
+from rich.console import Console
+
+from custom_analyser.config import Config
+from custom_analyser.orchestrator import Orchestrator
 
 
 @dataclass
@@ -100,7 +109,6 @@ def _display_config_diff(
         current_config: Current config (model_dump filtered to hashed fields).
         console: Rich console for output (injectable for testing).
     """
-    from rich.console import Console
     console = console or Console()
 
     all_keys = sorted(set(list(old_snapshot.keys()) + list(current_config.keys())))
@@ -148,7 +156,6 @@ def _resolve_run_mode(
         config: Validated Config object.
         console: Rich console for output (injectable for testing).
     """
-    from rich.console import Console
     console = console or Console()
     vs = version_status
 
@@ -287,7 +294,6 @@ def _display_preflight(
         run_mode: Resolved RunMode.
         console: Rich console for output (injectable for testing).
     """
-    from rich.console import Console
     from rich.panel import Panel
     from rich.table import Table
     console = console or Console()
@@ -386,7 +392,6 @@ def _display_final_summary(
         aggregation: AggregationSummary dict or None.
         console: Rich console for output (injectable for testing).
     """
-    from rich.console import Console
     console = console or Console()
 
     # Header
@@ -627,3 +632,112 @@ class ProgressDisplay:
     def __exit__(self, exc_type, exc_val, exc_tb):
         self._live.stop()
         return False
+
+
+def main(argv: list[str] | None = None) -> None:
+    """Top-level CLI sequence.
+
+    Parse args → load config → apply overrides → construct orchestrator →
+    preflight → resolve run mode → display → confirm/dry-run exit → run →
+    final summary → close.
+
+    Args:
+        argv: Argument list. None = sys.argv[1:] (for testing).
+    """
+    console = Console()
+    args = _parse_args(argv)
+    orchestrator = None
+
+    try:
+        # Load config
+        config_path = Path(args.config)
+        raw_yaml = config_path.read_text()
+        data = yaml.safe_load(raw_yaml)
+
+        if data is None:
+            console.print(f"[red]Error:[/red] Config file is empty: {config_path}")
+            sys.exit(1)
+        if not isinstance(data, dict):
+            console.print(
+                f"[red]Error:[/red] Config file must contain a YAML mapping, "
+                f"got {type(data).__name__}: {config_path}"
+            )
+            sys.exit(1)
+
+        # Apply CLI overrides before validation
+        if args.database:
+            data.setdefault("database", {})["name"] = args.database
+        if args.collection:
+            data.setdefault("database", {})["collection"] = args.collection
+
+        config = Config.model_validate(data)
+
+        # Construct orchestrator
+        orchestrator = Orchestrator(config, raw_yaml)
+
+        # Pre-flight
+        preflight = orchestrator.preflight()
+
+        # Resolve run mode
+        run_mode = _resolve_run_mode(
+            preflight.version_status, args, orchestrator, config,
+            console=console,
+        )
+        run_mode.dry_run = args.dry_run
+
+        # Display pre-flight summary
+        _display_preflight(config, preflight, run_mode, console=console)
+
+        # Dry-run exits here
+        if run_mode.dry_run:
+            return
+
+        # Confirm
+        if not _confirm("Proceed?"):
+            sys.exit(0)
+
+        # Run with progress display
+        progress_display = ProgressDisplay(
+            total=preflight.document_count - (
+                len(run_mode.skip_doc_ids) if run_mode.skip_doc_ids else 0
+            ),
+            skipped=len(run_mode.skip_doc_ids) if run_mode.skip_doc_ids else 0,
+            config=config,
+        )
+
+        with progress_display:
+            run_result, aggregation = orchestrator.run(
+                run_mode.run_number,
+                skip_doc_ids=run_mode.skip_doc_ids,
+                overwrite=run_mode.overwrite,
+                cli_flags=run_mode.cli_flags,
+                resumed_from_run_number=run_mode.resumed_from_run_number,
+                on_progress=progress_display.update,
+            )
+
+        # Final summary
+        _display_final_summary(config, run_result, aggregation, console=console)
+
+    except FileNotFoundError:
+        console.print(f"[red]Error:[/red] Config file not found: {args.config}")
+        sys.exit(1)
+
+    except ValidationError as e:
+        console.print(f"[red]Config error:[/red]\n{e}")
+        sys.exit(1)
+
+    except KeyError as e:
+        console.print(f"[red]Error:[/red] Environment variable {e} not set")
+        sys.exit(1)
+
+    except ValueError as e:
+        console.print(f"[red]Error:[/red] {e}")
+        sys.exit(1)
+
+    except pymongo.errors.ConnectionFailure as e:
+        console.print(f"[red]Error:[/red] Could not connect to MongoDB: {e}")
+        sys.exit(1)
+
+    finally:
+        if orchestrator is not None:
+            orchestrator.close()

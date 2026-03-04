@@ -947,3 +947,116 @@ class TestProgressDisplay:
         pd = ProgressDisplay(total=10, skipped=0, config=config)
         pd.__enter__()
         pd.__exit__(None, None, None)
+
+
+class TestMain:
+    """main() integration — end-to-end with mocked orchestrator."""
+
+    def test_config_file_not_found(self, capsys):
+        """Missing config file prints clean error, no traceback."""
+        from custom_analyser.cli import main
+        with pytest.raises(SystemExit) as exc_info:
+            main(["--config", "nonexistent.yaml"])
+        assert exc_info.value.code != 0
+        captured = capsys.readouterr()
+        assert "not found" in captured.out.lower() or "not found" in captured.err.lower()
+
+    def test_run_flag_without_modifier_errors(self, capsys):
+        """--run N without --resume or --overwrite produces error."""
+        from custom_analyser.cli import main
+        with patch("custom_analyser.cli.Path") as mock_path:
+            mock_path.return_value.read_text.return_value = "analysis_key: test"
+            with patch("custom_analyser.cli.yaml") as mock_yaml:
+                mock_yaml.safe_load.return_value = {}
+                with patch("custom_analyser.cli.Config") as mock_config_cls:
+                    mock_config_cls.model_validate.return_value = MagicMock()
+                    with patch("custom_analyser.cli.Orchestrator") as mock_orch_cls:
+                        mock_orch = MagicMock()
+                        mock_orch_cls.return_value = mock_orch
+                        mock_orch.preflight.return_value = _make_preflight(
+                            version_status=_make_version_status(
+                                has_existing=True, latest_run=1,
+                            ),
+                        )
+                        with pytest.raises(SystemExit):
+                            main(["--run", "5"])
+
+    def test_dry_run_exits_after_display(self, tmp_path):
+        """--dry-run displays preflight and exits without calling run()."""
+        from custom_analyser.cli import main
+        config_path = tmp_path / "config.yaml"
+        config_path.write_text("analysis_key: test")
+
+        with patch("custom_analyser.cli.yaml") as mock_yaml:
+            mock_yaml.safe_load.return_value = {"analysis_key": "test"}
+            with patch("custom_analyser.cli.Config") as mock_config_cls:
+                config = _make_config_mock()
+                mock_config_cls.model_validate.return_value = config
+                with patch("custom_analyser.cli.Orchestrator") as mock_orch_cls:
+                    mock_orch = MagicMock()
+                    mock_orch_cls.return_value = mock_orch
+                    mock_orch.preflight.return_value = _make_preflight()
+                    with patch("custom_analyser.cli._display_preflight"):
+                        main(["--config", str(config_path), "--dry-run"])
+
+                    # run() should NOT have been called
+                    mock_orch.run.assert_not_called()
+                    # close() should always be called
+                    mock_orch.close.assert_called_once()
+
+    def test_pydantic_validation_error_clean_message(self, tmp_path, capsys):
+        """Pydantic ValidationError prints clean error, no traceback."""
+        from custom_analyser.cli import main
+        from pydantic import ValidationError
+
+        config_path = tmp_path / "config.yaml"
+        config_path.write_text("bad: config")
+
+        with patch("custom_analyser.cli.yaml") as mock_yaml:
+            mock_yaml.safe_load.return_value = {"bad": "config"}
+            with patch("custom_analyser.cli.Config") as mock_config_cls:
+                mock_config_cls.model_validate.side_effect = ValidationError.from_exception_data(
+                    "Config", []
+                )
+                with pytest.raises(SystemExit) as exc_info:
+                    main(["--config", str(config_path)])
+                assert exc_info.value.code != 0
+
+    def test_mongodb_connection_error_clean_message(self, tmp_path, capsys):
+        """pymongo.errors.ConnectionFailure prints clean error."""
+        from custom_analyser.cli import main
+        import pymongo.errors
+
+        config_path = tmp_path / "config.yaml"
+        config_path.write_text("test: config")
+
+        with patch("custom_analyser.cli.yaml") as mock_yaml:
+            mock_yaml.safe_load.return_value = {}
+            with patch("custom_analyser.cli.Config") as mock_config_cls:
+                mock_config_cls.model_validate.return_value = _make_config_mock()
+                with patch("custom_analyser.cli.Orchestrator") as mock_orch_cls:
+                    mock_orch_cls.side_effect = pymongo.errors.ConnectionFailure(
+                        "connection refused"
+                    )
+                    with pytest.raises(SystemExit) as exc_info:
+                        main(["--config", str(config_path)])
+                    assert exc_info.value.code != 0
+
+    def test_orchestrator_close_always_called(self, tmp_path):
+        """orchestrator.close() is called even when errors occur."""
+        from custom_analyser.cli import main
+
+        config_path = tmp_path / "config.yaml"
+        config_path.write_text("test: config")
+
+        with patch("custom_analyser.cli.yaml") as mock_yaml:
+            mock_yaml.safe_load.return_value = {}
+            with patch("custom_analyser.cli.Config") as mock_config_cls:
+                mock_config_cls.model_validate.return_value = _make_config_mock()
+                with patch("custom_analyser.cli.Orchestrator") as mock_orch_cls:
+                    mock_orch = MagicMock()
+                    mock_orch_cls.return_value = mock_orch
+                    mock_orch.preflight.side_effect = ValueError("no docs")
+                    with pytest.raises(SystemExit):
+                        main(["--config", str(config_path)])
+                    mock_orch.close.assert_called_once()
