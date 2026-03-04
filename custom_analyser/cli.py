@@ -76,3 +76,51 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
 
     return parser.parse_args(argv)
+
+
+def _confirm(message: str) -> bool:
+    """Prompt user for [y/N] confirmation. Returns True only on y/Y."""
+    response = input(f" {message} [y/N] ")
+    return response.strip().lower() == "y"
+
+
+def _display_config_diff(
+    old_snapshot: dict, current_config: dict, *, console=None,
+) -> None:
+    """Display changed analysis-affecting config fields as before/after pairs.
+
+    Compares two config dicts (already filtered to analysis-affecting fields
+    by the caller — the audit client stores config_snapshot as model_dump()).
+    Walks top-level keys. For nested dicts, compares the whole subtree.
+
+    Args:
+        old_snapshot: Previous run's config snapshot (from audit).
+        current_config: Current config (model_dump filtered to hashed fields).
+        console: Rich console for output (injectable for testing).
+    """
+    from rich.console import Console
+    console = console or Console()
+
+    all_keys = sorted(set(list(old_snapshot.keys()) + list(current_config.keys())))
+
+    changes = []
+    for key in all_keys:
+        old_val = old_snapshot.get(key)
+        new_val = current_config.get(key)
+        if old_val != new_val:
+            changes.append((key, old_val, new_val))
+
+    if not changes:
+        return
+
+    console.print("\n [bold]Config changes:[/bold]")
+    for key, old_val, new_val in changes:
+        if old_val is None:
+            console.print(f"   [green]+ {key}:[/green] {new_val}")
+        elif new_val is None:
+            console.print(f"   [red]- {key}:[/red] {old_val}")
+        else:
+            console.print(f"   [yellow]{key}:[/yellow]")
+            console.print(f"     before: {old_val}")
+            console.print(f"     after:  {new_val}")
+    console.print()
