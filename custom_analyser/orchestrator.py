@@ -73,6 +73,7 @@ class ProgressEvent:
     status: str
     duration_ms: int
     error_message: str | None
+    error_type: str | None
     tokens: dict
     sequence_number: int
 
@@ -530,6 +531,7 @@ class Orchestrator:
                 status=status,
                 duration_ms=duration_ms,
                 error_message=error_message,
+                error_type=error_type,
                 tokens=tokens,
                 sequence_number=0,  # Assigned by main thread
             )
@@ -608,7 +610,7 @@ class Orchestrator:
 
                         # Failure detection (main thread — not thread-safe, by design)
                         condition = failure_detector.record(
-                            event.status, event.error_message,
+                            event.status, event.error_type,
                         )
                         if condition is not None:
                             logger.error(
@@ -639,6 +641,10 @@ class Orchestrator:
             # --- Finalise ---
             signal.signal(signal.SIGINT, original_sigint)
             provider.close()
+
+            # SIGINT sets shutdown_event but doesn't update run_status
+            if shutdown_event.is_set() and run_status == "completed":
+                run_status = "interrupted"
 
             skipped_count = len(skip_doc_ids) if skip_doc_ids else 0
             total_count = success_count + error_count

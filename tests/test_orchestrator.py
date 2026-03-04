@@ -187,6 +187,7 @@ class TestDataContracts:
             status="success",
             duration_ms=1100,
             error_message=None,
+            error_type=None,
             tokens={"input": 100, "output": 50},
             sequence_number=1,
         )
@@ -834,5 +835,126 @@ class TestRunErrorHandling:
             run_result, _ = orch.run(run_number=1)
             assert run_result.success_count == 1
             assert len(handler.calls) == 2
+        finally:
+            orch.close()
+
+
+class TestRunFatalConditions:
+    """FatalProviderError, failure detector, and SIGINT handling."""
+
+    def test_fatal_provider_error_stops_run(self, test_db, tmp_path, monkeypatch):
+        """HTTP 401 (FatalProviderError) stops processing immediately."""
+        config = _minimal_config(test_db.name)
+        monkeypatch.setenv("TEST_MONGO_URI", "mongodb://localhost:27017")
+        handler = _make_handler([
+            _error_response_body(401, "Unauthorized"),
+        ])
+        _patch_provider(monkeypatch, config, handler)
+        _insert_docs(test_db, "test_docs", [
+            {"title": "Doc A"},
+            {"title": "Doc B"},
+        ])
+
+        orch = Orchestrator(config, "# test", base_dir=tmp_path)
+        try:
+            run_result, _ = orch.run(run_number=1)
+            # Run completes but is interrupted
+            audit = test_db["_analysis_runs"].find_one({
+                "analysis_key": "test-analysis", "run_number": 1,
+            })
+            assert audit["status"] == "interrupted"
+        finally:
+            orch.close()
+
+    def test_failure_detector_stops_dispatch(self, test_db, tmp_path, monkeypatch):
+        """Consecutive same-type errors trigger fatal condition."""
+        config_data = {
+            "analysis_key": "test-analysis",
+            "database": {
+                "connection_env_var": "TEST_MONGO_URI",
+                "name": test_db.name,
+                "collection": "test_docs",
+            },
+            "fields": ["title"],
+            "prompt": "Classify:\n{document}\n\nReturn JSON.",
+            "llm": {"model_id": "test-model"},
+            "api": {"provider": "openrouter", "api_key_env_var": "TEST_API_KEY"},
+            "processing": {
+                "max_concurrent": 1,
+                "max_retries": 0,
+                "consecutive_failure_limit": 3,
+                "error_rate_window": 100,
+                "error_rate_threshold": 0.99,
+            },
+        }
+        config = Config.model_validate(config_data)
+        monkeypatch.setenv("TEST_MONGO_URI", "mongodb://localhost:27017")
+        handler = _make_handler([_error_response_body(500, "down")])
+        _patch_provider(monkeypatch, config, handler)
+        # Insert more docs than the consecutive limit
+        _insert_docs(test_db, "test_docs", [
+            {"title": f"Doc {i}"} for i in range(10)
+        ])
+
+        orch = Orchestrator(config, "# test", base_dir=tmp_path)
+        try:
+            run_result, _ = orch.run(run_number=1)
+            # Failure detector triggered — not all 10 docs processed
+            total = run_result.success_count + run_result.error_count
+            assert total < 10
+            assert run_result.error_count >= 3
+            audit = test_db["_analysis_runs"].find_one({
+                "analysis_key": "test-analysis", "run_number": 1,
+            })
+            assert audit["status"] == "interrupted"
+        finally:
+            orch.close()
+
+    def test_sigint_sets_shutdown_flag(self, test_db, tmp_path, monkeypatch):
+        """First Ctrl+C stops dispatch, lets in-flight finish."""
+        import signal as signal_mod
+
+        config_data = {
+            "analysis_key": "test-analysis",
+            "database": {
+                "connection_env_var": "TEST_MONGO_URI",
+                "name": test_db.name,
+                "collection": "test_docs",
+            },
+            "fields": ["title"],
+            "prompt": "Classify:\n{document}\n\nReturn JSON.",
+            "llm": {"model_id": "test-model"},
+            "api": {"provider": "openrouter", "api_key_env_var": "TEST_API_KEY"},
+            "processing": {"max_concurrent": 1},
+        }
+        config = Config.model_validate(config_data)
+        monkeypatch.setenv("TEST_MONGO_URI", "mongodb://localhost:27017")
+
+        call_count = [0]
+
+        def slow_handler(request):
+            call_count[0] += 1
+            if call_count[0] == 2:
+                # Simulate Ctrl+C during second document
+                os.kill(os.getpid(), signal_mod.SIGINT)
+            _, body = _ok_response_body()
+            return httpx.Response(200, json=body)
+
+        _patch_provider(monkeypatch, config, slow_handler)
+        _insert_docs(test_db, "test_docs", [
+            {"title": f"Doc {i}"} for i in range(5)
+        ])
+
+        orch = Orchestrator(config, "# test", base_dir=tmp_path)
+        try:
+            run_result, _ = orch.run(run_number=1)
+            # Not all 5 docs processed — shutdown stopped dispatch
+            total = run_result.success_count + run_result.error_count
+            assert total < 5
+            assert run_result.success_count >= 1
+            audit = test_db["_analysis_runs"].find_one({
+                "analysis_key": "test-analysis", "run_number": 1,
+            })
+            assert audit["status"] == "interrupted"
         finally:
             orch.close()
