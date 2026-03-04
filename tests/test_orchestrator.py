@@ -640,3 +640,199 @@ class TestRunHappyPath:
             assert len(handler.calls) == 1
         finally:
             orch.close()
+
+
+class TestRunErrorHandling:
+    """Worker retry logic for retriable and non-retriable errors."""
+
+    def test_retry_then_success(self, test_db, tmp_path, monkeypatch):
+        """Retriable error on first attempt, success on second."""
+        config = _minimal_config(test_db.name)
+        monkeypatch.setenv("TEST_MONGO_URI", "mongodb://localhost:27017")
+        handler = _make_handler([
+            _error_response_body(500, "Server error"),  # attempt 1: retriable
+            _ok_response_body(),                        # attempt 2: success
+        ])
+        _patch_provider(monkeypatch, config, handler)
+        doc_ids = _insert_docs(test_db, "test_docs", [{"title": "Doc A"}])
+
+        orch = Orchestrator(config, "# test", base_dir=tmp_path)
+        try:
+            run_result, _ = orch.run(run_number=1)
+            assert run_result.success_count == 1
+            assert run_result.error_count == 0
+            # Two LLM calls made (1 retry + 1 success)
+            assert len(handler.calls) == 2
+            # MongoDB result shows retries
+            doc = test_db["test_docs"].find_one({"_id": ObjectId(doc_ids[0])})
+            result = doc["_analysis"]["test-analysis"]["run_1"]
+            assert result["status"] == "success"
+            assert result["retries"] == 1
+        finally:
+            orch.close()
+
+    def test_non_retriable_error(self, test_db, tmp_path, monkeypatch):
+        """context_length_exceeded is not retried."""
+        config = _minimal_config(test_db.name)
+        monkeypatch.setenv("TEST_MONGO_URI", "mongodb://localhost:27017")
+        handler = _make_handler([
+            _error_response_body(400, "maximum context length exceeded"),
+        ])
+        _patch_provider(monkeypatch, config, handler)
+        doc_ids = _insert_docs(test_db, "test_docs", [{"title": "Doc A"}])
+
+        orch = Orchestrator(config, "# test", base_dir=tmp_path)
+        try:
+            run_result, _ = orch.run(run_number=1)
+            assert run_result.success_count == 0
+            assert run_result.error_count == 1
+            # Only 1 LLM call — no retries for context_length
+            assert len(handler.calls) == 1
+            # Error recorded in MongoDB
+            doc = test_db["test_docs"].find_one({"_id": ObjectId(doc_ids[0])})
+            result = doc["_analysis"]["test-analysis"]["run_1"]
+            assert result["status"] == "error"
+            assert result["error"]["type"] == "context_length_exceeded"
+            assert result["error"]["retriable"] is False
+            assert result["error"]["attempts"] == 1
+        finally:
+            orch.close()
+
+    def test_all_retries_exhausted(self, test_db, tmp_path, monkeypatch):
+        """All retry attempts fail — document recorded as error."""
+        config_data = {
+            "analysis_key": "test-analysis",
+            "database": {
+                "connection_env_var": "TEST_MONGO_URI",
+                "name": test_db.name,
+                "collection": "test_docs",
+            },
+            "fields": ["title"],
+            "prompt": "Classify:\n{document}\n\nReturn JSON.",
+            "llm": {"model_id": "test-model"},
+            "api": {"provider": "openrouter", "api_key_env_var": "TEST_API_KEY"},
+            "processing": {"max_retries": 2, "backoff_seconds": [0.01, 0.01]},
+        }
+        config = Config.model_validate(config_data)
+        monkeypatch.setenv("TEST_MONGO_URI", "mongodb://localhost:27017")
+        handler = _make_handler([
+            _error_response_body(500, "Server error"),
+            _error_response_body(500, "Server error"),
+            _error_response_body(500, "Server error"),
+        ])
+        _patch_provider(monkeypatch, config, handler)
+        _insert_docs(test_db, "test_docs", [{"title": "Doc A"}])
+
+        orch = Orchestrator(config, "# test", base_dir=tmp_path)
+        try:
+            run_result, _ = orch.run(run_number=1)
+            assert run_result.error_count == 1
+            # max_retries=2 → 3 total attempts
+            assert len(handler.calls) == 3
+        finally:
+            orch.close()
+
+    def test_schema_validation_error_retried(self, test_db, tmp_path, monkeypatch):
+        """SchemaValidationError is retriable."""
+        config_data = {
+            "analysis_key": "test-analysis",
+            "database": {
+                "connection_env_var": "TEST_MONGO_URI",
+                "name": test_db.name,
+                "collection": "test_docs",
+            },
+            "fields": ["title"],
+            "prompt": "Classify:\n{document}\n\nReturn JSON matching: {schema}",
+            "output_schema": {"doc_type": {"type": "string", "enum": ["law", "guidance"]}},
+            "llm": {"model_id": "test-model"},
+            "api": {"provider": "openrouter", "api_key_env_var": "TEST_API_KEY"},
+            "processing": {"max_retries": 1, "backoff_seconds": [0.01]},
+        }
+        config = Config.model_validate(config_data)
+        monkeypatch.setenv("TEST_MONGO_URI", "mongodb://localhost:27017")
+        handler = _make_handler([
+            # First: fails schema validation (invalid enum value)
+            _ok_response_body('{"doc_type": "INVALID"}'),
+            # Second: passes
+            _ok_response_body('{"doc_type": "law"}'),
+        ])
+        _patch_provider(monkeypatch, config, handler)
+        _insert_docs(test_db, "test_docs", [{"title": "Doc A"}])
+
+        orch = Orchestrator(config, "# test", base_dir=tmp_path)
+        try:
+            run_result, _ = orch.run(run_number=1)
+            assert run_result.success_count == 1
+            assert len(handler.calls) == 2
+        finally:
+            orch.close()
+
+    def test_malformed_json_retried(self, test_db, tmp_path, monkeypatch):
+        """Malformed JSON response (ParseError) is retriable."""
+        config_data = {
+            "analysis_key": "test-analysis",
+            "database": {
+                "connection_env_var": "TEST_MONGO_URI",
+                "name": test_db.name,
+                "collection": "test_docs",
+            },
+            "fields": ["title"],
+            "prompt": "Classify:\n{document}\n\nReturn JSON.",
+            "llm": {"model_id": "test-model"},
+            "api": {"provider": "openrouter", "api_key_env_var": "TEST_API_KEY"},
+            "processing": {"max_retries": 1, "backoff_seconds": [0.01]},
+        }
+        config = Config.model_validate(config_data)
+        monkeypatch.setenv("TEST_MONGO_URI", "mongodb://localhost:27017")
+        handler = _make_handler([
+            _ok_response_body("not valid json {{{"),  # ParseError
+            _ok_response_body('{"doc_type": "law"}'),  # success
+        ])
+        _patch_provider(monkeypatch, config, handler)
+        _insert_docs(test_db, "test_docs", [{"title": "Doc A"}])
+
+        orch = Orchestrator(config, "# test", base_dir=tmp_path)
+        try:
+            run_result, _ = orch.run(run_number=1)
+            assert run_result.success_count == 1
+            assert len(handler.calls) == 2
+        finally:
+            orch.close()
+
+    def test_truncated_response_retried(self, test_db, tmp_path, monkeypatch):
+        """finish_reason='length' (ParseError truncated_response) is retriable."""
+        config_data = {
+            "analysis_key": "test-analysis",
+            "database": {
+                "connection_env_var": "TEST_MONGO_URI",
+                "name": test_db.name,
+                "collection": "test_docs",
+            },
+            "fields": ["title"],
+            "prompt": "Classify:\n{document}\n\nReturn JSON.",
+            "llm": {"model_id": "test-model"},
+            "api": {"provider": "openrouter", "api_key_env_var": "TEST_API_KEY"},
+            "processing": {"max_retries": 1, "backoff_seconds": [0.01]},
+        }
+        config = Config.model_validate(config_data)
+        monkeypatch.setenv("TEST_MONGO_URI", "mongodb://localhost:27017")
+        # First response: truncated (finish_reason='length')
+        truncated = (200, {
+            "choices": [{"message": {"content": '{"partial": "da'}, "finish_reason": "length"}],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 50},
+            "model": "test-model",
+        })
+        handler = _make_handler([
+            truncated,
+            _ok_response_body('{"doc_type": "law"}'),
+        ])
+        _patch_provider(monkeypatch, config, handler)
+        _insert_docs(test_db, "test_docs", [{"title": "Doc A"}])
+
+        orch = Orchestrator(config, "# test", base_dir=tmp_path)
+        try:
+            run_result, _ = orch.run(run_number=1)
+            assert run_result.success_count == 1
+            assert len(handler.calls) == 2
+        finally:
+            orch.close()
