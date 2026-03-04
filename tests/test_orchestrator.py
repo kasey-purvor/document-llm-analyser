@@ -238,3 +238,76 @@ class TestConstructor:
             assert len(compound_indexes) == 1
         finally:
             orch.close()
+
+
+class TestPreflight:
+    """preflight() gathers data for the CLI's pre-flight display."""
+
+    def test_count_and_field_coverage(self, test_db, monkeypatch):
+        config = _minimal_config(test_db.name, fields=["title", "category"])
+        monkeypatch.setenv("TEST_MONGO_URI", "mongodb://localhost:27017")
+        _insert_docs(test_db, "test_docs", [
+            {"title": "Doc A", "category": "law"},
+            {"title": "Doc B", "category": "guidance"},
+            {"title": "Doc C"},  # missing category
+        ])
+
+        orch = Orchestrator(config, "# test config")
+        try:
+            result = orch.preflight()
+            assert result.document_count == 3
+            assert "title" in result.field_coverage
+            assert "category" in result.field_coverage
+            assert result.field_coverage["title"].docs_with_field == 3
+            assert result.field_coverage["category"].docs_with_field == 2
+        finally:
+            orch.close()
+
+    def test_cost_estimation(self, test_db, monkeypatch):
+        config = _minimal_config(test_db.name, pricing={
+            "input_per_million": 3.0,
+            "output_per_million": 15.0,
+        })
+        monkeypatch.setenv("TEST_MONGO_URI", "mongodb://localhost:27017")
+        _insert_docs(test_db, "test_docs", [
+            {"title": "Document with some content for token counting"},
+            {"title": "Another document to test cost estimation"},
+        ])
+
+        orch = Orchestrator(config, "# test config")
+        try:
+            result = orch.preflight()
+            ce = result.cost_estimate
+            assert ce.sample_size == 2
+            assert ce.avg_input_tokens > 0
+            # max_tokens is None → default 500
+            assert ce.estimated_output_tokens == 500
+            assert ce.total_estimated_tokens > 0
+            assert ce.estimated_cost > 0
+        finally:
+            orch.close()
+
+    def test_cost_estimation_uses_max_tokens(self, test_db, monkeypatch):
+        """When max_tokens is set, use it instead of the 500 default."""
+        config_data = {
+            "analysis_key": "test-analysis",
+            "database": {
+                "connection_env_var": "TEST_MONGO_URI",
+                "name": test_db.name,
+                "collection": "test_docs",
+            },
+            "fields": ["title"],
+            "prompt": "Classify:\n{document}\n\nReturn JSON.",
+            "llm": {"model_id": "test-model", "max_tokens": 200},
+            "api": {"provider": "openrouter", "api_key_env_var": "TEST_API_KEY"},
+        }
+        config = Config.model_validate(config_data)
+        monkeypatch.setenv("TEST_MONGO_URI", "mongodb://localhost:27017")
+        _insert_docs(test_db, "test_docs", [{"title": "Test doc"}])
+
+        orch = Orchestrator(config, "# test config")
+        try:
+            result = orch.preflight()
+            assert result.cost_estimate.estimated_output_tokens == 200
+        finally:
+            orch.close()
