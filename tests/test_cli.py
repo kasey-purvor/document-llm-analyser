@@ -189,3 +189,287 @@ class TestDisplayConfigDiff:
         _display_config_diff(old, new, console=console)
         output = buf.getvalue()
         assert "llm" in output
+
+
+# ---------------------------------------------------------------------------
+# Task 5: _resolve_run_mode()
+# ---------------------------------------------------------------------------
+
+from argparse import Namespace
+from custom_analyser.cli import _resolve_run_mode, RunMode
+from custom_analyser.orchestrator import VersionStatus
+
+
+def _make_args(**overrides) -> Namespace:
+    """Build an argparse.Namespace with defaults."""
+    defaults = {
+        "config": "analysis_config.yaml",
+        "database": None,
+        "collection": None,
+        "dry_run": False,
+        "resume": False,
+        "overwrite": False,
+        "run": None,
+    }
+    defaults.update(overrides)
+    return Namespace(**defaults)
+
+
+def _make_version_status(
+    has_existing=False, latest_run=None, config_changed=False, next_run=1,
+) -> VersionStatus:
+    return VersionStatus(
+        has_existing_results=has_existing,
+        latest_run_number=latest_run,
+        config_changed=config_changed,
+        next_run_number=next_run,
+    )
+
+
+class TestResolveRunMode:
+    """Run mode resolution — behaviour matrix from design.md Section 7."""
+
+    def test_first_run_no_existing_results(self):
+        """No existing results → run 1, no flags needed."""
+        vs = _make_version_status(has_existing=False, next_run=1)
+        args = _make_args()
+        orchestrator = MagicMock()
+        config = MagicMock()
+
+        mode = _resolve_run_mode(vs, args, orchestrator, config)
+
+        assert mode.run_number == 1
+        assert mode.overwrite is False
+        assert mode.skip_doc_ids is None
+
+    def test_config_changed_no_flag_user_confirms(self):
+        """Config changed, no flag → prompt, user confirms → new version."""
+        vs = _make_version_status(
+            has_existing=True, latest_run=2, config_changed=True, next_run=3,
+        )
+        args = _make_args()
+        orchestrator = MagicMock()
+        orchestrator.get_config_snapshot.return_value = {"prompt": "old"}
+        config = MagicMock()
+        config.model_dump.return_value = {"prompt": "new"}
+
+        with patch("custom_analyser.cli._confirm", return_value=True):
+            with patch("custom_analyser.cli._display_config_diff"):
+                mode = _resolve_run_mode(vs, args, orchestrator, config)
+
+        assert mode.run_number == 3
+
+    def test_config_changed_no_flag_user_declines(self):
+        """Config changed, no flag → prompt, user declines → sys.exit."""
+        vs = _make_version_status(
+            has_existing=True, latest_run=2, config_changed=True, next_run=3,
+        )
+        args = _make_args()
+        orchestrator = MagicMock()
+        orchestrator.get_config_snapshot.return_value = {"prompt": "old"}
+        config = MagicMock()
+        config.model_dump.return_value = {"prompt": "new"}
+
+        with patch("custom_analyser.cli._confirm", return_value=False):
+            with patch("custom_analyser.cli._display_config_diff"):
+                with pytest.raises(SystemExit):
+                    _resolve_run_mode(vs, args, orchestrator, config)
+
+    def test_config_unchanged_no_flag_errors(self):
+        """Existing results, config unchanged, no flag → error message + exit."""
+        vs = _make_version_status(
+            has_existing=True, latest_run=1, config_changed=False, next_run=2,
+        )
+        args = _make_args()
+        orchestrator = MagicMock()
+        config = MagicMock()
+
+        with pytest.raises(SystemExit):
+            _resolve_run_mode(vs, args, orchestrator, config)
+
+    def test_resume_config_match(self):
+        """--resume with config match → skip successful, retry errors."""
+        vs = _make_version_status(
+            has_existing=True, latest_run=2, config_changed=False, next_run=3,
+        )
+        args = _make_args(resume=True)
+        orchestrator = MagicMock()
+        orchestrator.get_resume_statuses.return_value = {
+            "doc_a": "success",
+            "doc_b": "error",
+            "doc_c": None,
+        }
+        config = MagicMock()
+
+        mode = _resolve_run_mode(vs, args, orchestrator, config)
+
+        assert mode.run_number == 2
+        assert mode.skip_doc_ids == {"doc_a"}
+        assert mode.resumed_from_run_number == 2
+        assert mode.resume_stats == {"skip": 1, "retry": 1, "new": 1}
+
+    def test_resume_config_mismatch_user_confirms(self):
+        """--resume with config mismatch → warn, user confirms → proceed."""
+        vs = _make_version_status(
+            has_existing=True, latest_run=1, config_changed=True, next_run=2,
+        )
+        args = _make_args(resume=True)
+        orchestrator = MagicMock()
+        orchestrator.get_config_snapshot.return_value = {"prompt": "old"}
+        orchestrator.get_resume_statuses.return_value = {"doc_a": "success"}
+        config = MagicMock()
+        config.model_dump.return_value = {"prompt": "new"}
+
+        with patch("custom_analyser.cli._confirm", return_value=True):
+            with patch("custom_analyser.cli._display_config_diff"):
+                mode = _resolve_run_mode(vs, args, orchestrator, config)
+
+        assert mode.run_number == 1
+        assert mode.resumed_from_run_number == 1
+
+    def test_resume_config_mismatch_user_declines(self):
+        """--resume with config mismatch → warn, user declines → exit."""
+        vs = _make_version_status(
+            has_existing=True, latest_run=1, config_changed=True, next_run=2,
+        )
+        args = _make_args(resume=True)
+        orchestrator = MagicMock()
+        orchestrator.get_config_snapshot.return_value = {"prompt": "old"}
+        config = MagicMock()
+        config.model_dump.return_value = {"prompt": "new"}
+
+        with patch("custom_analyser.cli._confirm", return_value=False):
+            with patch("custom_analyser.cli._display_config_diff"):
+                with pytest.raises(SystemExit):
+                    _resolve_run_mode(vs, args, orchestrator, config)
+
+    def test_overwrite_user_confirms(self):
+        """--overwrite → show details, user confirms → overwrite mode."""
+        vs = _make_version_status(
+            has_existing=True, latest_run=2, config_changed=False, next_run=3,
+        )
+        args = _make_args(overwrite=True)
+        orchestrator = MagicMock()
+        orchestrator.get_run_metadata.return_value = {
+            "run_number": 2,
+            "counts": {"total": 50},
+            "started_at": "2026-03-01T10:00:00Z",
+        }
+        config = MagicMock()
+
+        with patch("custom_analyser.cli._confirm", return_value=True):
+            mode = _resolve_run_mode(vs, args, orchestrator, config)
+
+        assert mode.run_number == 2
+        assert mode.overwrite is True
+
+    def test_overwrite_user_declines(self):
+        """--overwrite → show details, user declines → exit."""
+        vs = _make_version_status(
+            has_existing=True, latest_run=2, config_changed=False, next_run=3,
+        )
+        args = _make_args(overwrite=True)
+        orchestrator = MagicMock()
+        orchestrator.get_run_metadata.return_value = {
+            "run_number": 2,
+            "counts": {"total": 50},
+            "started_at": "2026-03-01T10:00:00Z",
+        }
+        config = MagicMock()
+
+        with patch("custom_analyser.cli._confirm", return_value=False):
+            with pytest.raises(SystemExit):
+                _resolve_run_mode(vs, args, orchestrator, config)
+
+    def test_run_flag_with_resume(self):
+        """--resume --run 1 targets specific run."""
+        vs = _make_version_status(
+            has_existing=True, latest_run=3, config_changed=False, next_run=4,
+        )
+        args = _make_args(resume=True, run=1)
+        orchestrator = MagicMock()
+        orchestrator.get_run_metadata.return_value = {"run_number": 1}
+        orchestrator.get_resume_statuses.return_value = {"doc_a": "error"}
+        config = MagicMock()
+
+        mode = _resolve_run_mode(vs, args, orchestrator, config)
+
+        assert mode.run_number == 1
+        assert mode.resumed_from_run_number == 1
+
+    def test_run_flag_with_overwrite(self):
+        """--overwrite --run 1 targets specific run."""
+        vs = _make_version_status(
+            has_existing=True, latest_run=3, config_changed=False, next_run=4,
+        )
+        args = _make_args(overwrite=True, run=1)
+        orchestrator = MagicMock()
+        orchestrator.get_run_metadata.return_value = {
+            "run_number": 1,
+            "counts": {"total": 10},
+            "started_at": "2026-03-01T10:00:00Z",
+        }
+        config = MagicMock()
+
+        with patch("custom_analyser.cli._confirm", return_value=True):
+            mode = _resolve_run_mode(vs, args, orchestrator, config)
+
+        assert mode.run_number == 1
+        assert mode.overwrite is True
+
+    def test_run_flag_target_not_found_errors(self):
+        """--run N where run N doesn't exist → error + exit."""
+        vs = _make_version_status(
+            has_existing=True, latest_run=3, config_changed=False, next_run=4,
+        )
+        args = _make_args(resume=True, run=99)
+        orchestrator = MagicMock()
+        orchestrator.get_run_metadata.return_value = None
+        config = MagicMock()
+
+        with pytest.raises(SystemExit):
+            _resolve_run_mode(vs, args, orchestrator, config)
+
+    def test_run_flag_without_resume_or_overwrite_errors(self):
+        """--run N alone → error + exit."""
+        vs = _make_version_status(has_existing=True, latest_run=1)
+        args = _make_args(run=5)
+        orchestrator = MagicMock()
+        config = MagicMock()
+
+        with pytest.raises(SystemExit):
+            _resolve_run_mode(vs, args, orchestrator, config)
+
+    def test_resume_no_existing_results_errors(self):
+        """--resume with no existing results → error + exit."""
+        vs = _make_version_status(has_existing=False)
+        args = _make_args(resume=True)
+        orchestrator = MagicMock()
+        config = MagicMock()
+
+        with pytest.raises(SystemExit):
+            _resolve_run_mode(vs, args, orchestrator, config)
+
+    def test_overwrite_no_existing_results_errors(self):
+        """--overwrite with no existing results → error + exit."""
+        vs = _make_version_status(has_existing=False)
+        args = _make_args(overwrite=True)
+        orchestrator = MagicMock()
+        config = MagicMock()
+
+        with pytest.raises(SystemExit):
+            _resolve_run_mode(vs, args, orchestrator, config)
+
+    def test_cli_flags_captured_in_run_mode(self):
+        """RunMode.cli_flags snapshot includes all relevant flags."""
+        vs = _make_version_status(has_existing=False, next_run=1)
+        args = _make_args(dry_run=True)
+        orchestrator = MagicMock()
+        config = MagicMock()
+
+        mode = _resolve_run_mode(vs, args, orchestrator, config)
+
+        assert "resume" in mode.cli_flags
+        assert "overwrite" in mode.cli_flags
+        assert "dry_run" in mode.cli_flags
+        assert "run" in mode.cli_flags
