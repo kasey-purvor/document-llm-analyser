@@ -34,7 +34,11 @@ class AuditClient:
     ) -> None:
         """Update an existing run record. Called at completion/interruption."""
         self._collection.update_one(
-            {"analysis_key": analysis_key, "run_number": run_number},
+            {
+                "analysis_key": analysis_key,
+                "run_number": run_number,
+                "status": "running",
+            },
             {"$set": updates},
         )
 

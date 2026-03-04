@@ -958,3 +958,203 @@ class TestRunFatalConditions:
             assert audit["status"] == "interrupted"
         finally:
             orch.close()
+
+
+class TestRunOperational:
+    """Overwrite archive, version cap, aggregation output."""
+
+    def test_overwrite_archives_old_directory(self, test_db, tmp_path, monkeypatch):
+        config = _minimal_config(test_db.name)
+        monkeypatch.setenv("TEST_MONGO_URI", "mongodb://localhost:27017")
+        handler = _make_handler([_ok_response_body()])
+        _patch_provider(monkeypatch, config, handler)
+        _insert_docs(test_db, "test_docs", [{"title": "Doc A"}])
+
+        # Create an existing run directory
+        old_dir = tmp_path / "output" / "test-analysis" / "run_1"
+        old_dir.mkdir(parents=True)
+        (old_dir / "old_file.txt").write_text("old content")
+
+        orch = Orchestrator(config, "# test", base_dir=tmp_path)
+        try:
+            orch.run(run_number=1, overwrite=True)
+            # Old directory archived
+            analysis_dir = tmp_path / "output" / "test-analysis"
+            archived = [
+                d.name for d in analysis_dir.iterdir()
+                if d.name.startswith("run_1_archived_")
+            ]
+            assert len(archived) == 1
+            # New run directory exists
+            assert (analysis_dir / "run_1").exists()
+            assert (analysis_dir / "run_1" / "config.yaml").exists()
+        finally:
+            orch.close()
+
+    def test_version_cap_unsets_old_runs(self, test_db, tmp_path, monkeypatch):
+        """Run 4 should unset run_1 (cap 3: keep 2, 3, 4)."""
+        config = _minimal_config(test_db.name)
+        monkeypatch.setenv("TEST_MONGO_URI", "mongodb://localhost:27017")
+        handler = _make_handler([_ok_response_body()])
+        _patch_provider(monkeypatch, config, handler)
+        doc_ids = _insert_docs(test_db, "test_docs", [{"title": "Doc A"}])
+
+        # Simulate existing run_1, run_2, run_3 results
+        test_db["test_docs"].update_one(
+            {"_id": ObjectId(doc_ids[0])},
+            {"$set": {
+                "_analysis.test-analysis.run_1": {"status": "success"},
+                "_analysis.test-analysis.run_2": {"status": "success"},
+                "_analysis.test-analysis.run_3": {"status": "success"},
+            }},
+        )
+
+        orch = Orchestrator(config, "# test", base_dir=tmp_path)
+        try:
+            orch.run(run_number=4)
+            doc = test_db["test_docs"].find_one({"_id": ObjectId(doc_ids[0])})
+            analysis = doc["_analysis"]["test-analysis"]
+            # run_1 should be unset
+            assert "run_1" not in analysis
+            # run_2, run_3, run_4 should exist
+            assert "run_2" in analysis
+            assert "run_3" in analysis
+            assert "run_4" in analysis
+        finally:
+            orch.close()
+
+    def test_version_cap_no_unset_for_early_runs(self, test_db, tmp_path, monkeypatch):
+        """Runs 1-3 don't unset anything (cap 3)."""
+        config = _minimal_config(test_db.name)
+        monkeypatch.setenv("TEST_MONGO_URI", "mongodb://localhost:27017")
+        handler = _make_handler([_ok_response_body()])
+        _patch_provider(monkeypatch, config, handler)
+        doc_ids = _insert_docs(test_db, "test_docs", [{"title": "Doc A"}])
+        test_db["test_docs"].update_one(
+            {"_id": ObjectId(doc_ids[0])},
+            {"$set": {
+                "_analysis.test-analysis.run_1": {"status": "success"},
+                "_analysis.test-analysis.run_2": {"status": "success"},
+            }},
+        )
+
+        orch = Orchestrator(config, "# test", base_dir=tmp_path)
+        try:
+            orch.run(run_number=3)
+            doc = test_db["test_docs"].find_one({"_id": ObjectId(doc_ids[0])})
+            analysis = doc["_analysis"]["test-analysis"]
+            # All three runs should exist
+            assert "run_1" in analysis
+            assert "run_2" in analysis
+            assert "run_3" in analysis
+        finally:
+            orch.close()
+
+    def test_aggregation_written(self, test_db, tmp_path, monkeypatch):
+        config = _minimal_config(test_db.name)
+        monkeypatch.setenv("TEST_MONGO_URI", "mongodb://localhost:27017")
+        handler = _make_handler([
+            _ok_response_body('{"doc_type": "law", "confidence": 0.9}'),
+            _ok_response_body('{"doc_type": "guidance", "confidence": 0.8}'),
+        ])
+        _patch_provider(monkeypatch, config, handler)
+        _insert_docs(test_db, "test_docs", [
+            {"title": "Doc A"},
+            {"title": "Doc B"},
+        ])
+
+        orch = Orchestrator(config, "# test", base_dir=tmp_path)
+        try:
+            run_result, agg = orch.run(run_number=1)
+
+            # Aggregation returned
+            assert agg is not None
+            assert agg["run_number"] == 1
+            assert agg["success_count"] == 2
+            assert "doc_type" in agg["field_discovery"]
+
+            # Aggregation written to disk
+            agg_file = tmp_path / "output" / "test-analysis" / "run_1" / "aggregation.json"
+            assert agg_file.exists()
+            disk_agg = json.loads(agg_file.read_text())
+            assert disk_agg["success_count"] == 2
+        finally:
+            orch.close()
+
+    def test_no_aggregation_when_all_errors(self, test_db, tmp_path, monkeypatch):
+        """When all documents fail, aggregation is None."""
+        config_data = {
+            "analysis_key": "test-analysis",
+            "database": {
+                "connection_env_var": "TEST_MONGO_URI",
+                "name": test_db.name,
+                "collection": "test_docs",
+            },
+            "fields": ["title"],
+            "prompt": "Classify:\n{document}\n\nReturn JSON.",
+            "llm": {"model_id": "test-model"},
+            "api": {"provider": "openrouter", "api_key_env_var": "TEST_API_KEY"},
+            "processing": {"max_retries": 0},
+        }
+        config = Config.model_validate(config_data)
+        monkeypatch.setenv("TEST_MONGO_URI", "mongodb://localhost:27017")
+        handler = _make_handler([_error_response_body(500, "down")])
+        _patch_provider(monkeypatch, config, handler)
+        _insert_docs(test_db, "test_docs", [{"title": "Doc A"}])
+
+        orch = Orchestrator(config, "# test", base_dir=tmp_path)
+        try:
+            run_result, agg = orch.run(run_number=1)
+            assert agg is None
+            agg_file = tmp_path / "output" / "test-analysis" / "run_1" / "aggregation.json"
+            assert not agg_file.exists()
+        finally:
+            orch.close()
+
+    def test_audit_record_with_resume(self, test_db, tmp_path, monkeypatch):
+        """Resumed run includes original_config_snapshot in audit."""
+        config = _minimal_config(test_db.name)
+        monkeypatch.setenv("TEST_MONGO_URI", "mongodb://localhost:27017")
+        handler = _make_handler([_ok_response_body()])
+        _patch_provider(monkeypatch, config, handler)
+        _insert_docs(test_db, "test_docs", [{"title": "Doc A"}])
+
+        # Insert original run's audit record
+        test_db["_analysis_runs"].insert_one({
+            "analysis_key": "test-analysis",
+            "run_number": 1,
+            "config_snapshot": {"prompt": "original prompt"},
+        })
+
+        orch = Orchestrator(config, "# test", base_dir=tmp_path)
+        try:
+            orch.run(run_number=1, resumed_from_run_number=1)
+            # Find the NEW audit record (there are now 2 for run_number=1)
+            records = list(test_db["_analysis_runs"].find({
+                "analysis_key": "test-analysis",
+                "run_number": 1,
+                "status": "completed",
+            }))
+            assert len(records) == 1
+            assert records[0]["original_config_snapshot"] == {"prompt": "original prompt"}
+            assert records[0]["resumed_from_run_number"] == 1
+        finally:
+            orch.close()
+
+    def test_run_log_created(self, test_db, tmp_path, monkeypatch):
+        config = _minimal_config(test_db.name)
+        monkeypatch.setenv("TEST_MONGO_URI", "mongodb://localhost:27017")
+        handler = _make_handler([_ok_response_body()])
+        _patch_provider(monkeypatch, config, handler)
+        _insert_docs(test_db, "test_docs", [{"title": "Doc A"}])
+
+        orch = Orchestrator(config, "# test", base_dir=tmp_path)
+        try:
+            orch.run(run_number=1)
+            log_file = tmp_path / "output" / "test-analysis" / "run_1" / "run.log"
+            assert log_file.exists()
+            log_content = log_file.read_text()
+            # At least one log line from the worker
+            assert len(log_content) > 0
+        finally:
+            orch.close()
