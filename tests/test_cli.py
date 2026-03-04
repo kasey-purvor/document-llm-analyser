@@ -864,3 +864,86 @@ class TestDisplayFinalSummary:
         output = buf.getvalue()
 
         assert "reasoning" in output
+
+
+# ---------------------------------------------------------------------------
+# Task 7: ProgressDisplay
+# ---------------------------------------------------------------------------
+
+
+def _make_progress_event(
+    doc_id="doc_abc123",
+    status="success",
+    duration_ms=1100,
+    error_message=None,
+    error_type=None,
+    tokens=None,
+    sequence_number=1,
+) -> ProgressEvent:
+    return ProgressEvent(
+        doc_id=doc_id,
+        status=status,
+        duration_ms=duration_ms,
+        error_message=error_message,
+        error_type=error_type,
+        tokens=tokens or {"input": 500, "output": 200},
+        sequence_number=sequence_number,
+    )
+
+
+class TestProgressDisplay:
+    """ProgressDisplay manages rich.Live context and running stats."""
+
+    def test_update_tracks_success_count(self):
+        """update() increments success count on successful events."""
+        from custom_analyser.cli import ProgressDisplay
+        config = _make_config_mock()
+        pd = ProgressDisplay(total=10, skipped=0, config=config)
+        pd.update(_make_progress_event(status="success"))
+        assert pd._success_count == 1
+
+    def test_update_tracks_error_count(self):
+        """update() increments error count on error events."""
+        from custom_analyser.cli import ProgressDisplay
+        config = _make_config_mock()
+        pd = ProgressDisplay(total=10, skipped=0, config=config)
+        pd.update(_make_progress_event(status="error", error_type="timeout"))
+        assert pd._error_count == 1
+
+    def test_update_accumulates_tokens(self):
+        """update() accumulates token counts."""
+        from custom_analyser.cli import ProgressDisplay
+        config = _make_config_mock()
+        pd = ProgressDisplay(total=10, skipped=0, config=config)
+        pd.update(_make_progress_event(tokens={"input": 500, "output": 200}))
+        pd.update(_make_progress_event(tokens={"input": 300, "output": 100}))
+        assert pd._total_tokens["input"] == 800
+        assert pd._total_tokens["output"] == 300
+
+    def test_update_tracks_recent_events(self):
+        """update() maintains deque of last 5 events."""
+        from custom_analyser.cli import ProgressDisplay
+        config = _make_config_mock()
+        pd = ProgressDisplay(total=10, skipped=0, config=config)
+        for i in range(7):
+            pd.update(_make_progress_event(
+                doc_id=f"doc_{i}", sequence_number=i + 1,
+            ))
+        assert len(pd._recent_events) == 5
+        # Oldest two dropped
+        assert pd._recent_events[0].doc_id == "doc_2"
+
+    def test_resume_pre_fills_progress(self):
+        """For resume, progress starts pre-filled with skipped count."""
+        from custom_analyser.cli import ProgressDisplay
+        config = _make_config_mock()
+        pd = ProgressDisplay(total=100, skipped=45, config=config)
+        assert pd._skipped == 45
+
+    def test_context_manager(self):
+        """ProgressDisplay works as context manager."""
+        from custom_analyser.cli import ProgressDisplay
+        config = _make_config_mock()
+        pd = ProgressDisplay(total=10, skipped=0, config=config)
+        pd.__enter__()
+        pd.__exit__(None, None, None)

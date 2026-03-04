@@ -2,6 +2,8 @@
 
 import argparse
 import sys
+import time
+from collections import deque
 from dataclasses import dataclass, field
 
 
@@ -502,3 +504,126 @@ def _display_final_summary(
 
     console.rule(style="bold")
     console.print()
+
+
+class ProgressDisplay:
+    """Live progress display for document processing.
+
+    Manages rich.Live context, progress bar, recent events deque,
+    and running cost/token counters.
+
+    Args:
+        total: Number of documents to process (not including skipped).
+        skipped: Number of already-complete documents (resume mode).
+        config: Config object for pricing rates.
+    """
+
+    def __init__(self, total: int, skipped: int, config):
+        self._total_to_process = total
+        self._skipped = skipped
+        self._config = config
+
+        # Running counters
+        self._success_count = 0
+        self._error_count = 0
+        self._total_tokens = {"input": 0, "output": 0}
+        self._start_time = time.monotonic()
+        self._recent_events: deque = deque(maxlen=5)
+
+        # Rich components
+        from rich.progress import Progress, BarColumn, TextColumn
+
+        self._progress = Progress(
+            TextColumn("[progress.description]{task.description}"),
+            BarColumn(),
+            TextColumn("{task.completed}/{task.total} ({task.percentage:.0f}%)"),
+        )
+        bar_total = skipped + total
+        self._task_id = self._progress.add_task(
+            "Progress", total=bar_total, completed=skipped,
+        )
+
+        from rich.live import Live
+
+        self._live = Live(self._progress, refresh_per_second=4)
+
+    def update(self, event) -> None:
+        """Process a ProgressEvent — update counters and display.
+
+        Called as on_progress callback from orchestrator.run().
+        """
+        if event.status == "success":
+            self._success_count += 1
+        else:
+            self._error_count += 1
+
+        self._total_tokens["input"] += event.tokens["input"]
+        self._total_tokens["output"] += event.tokens["output"]
+        self._recent_events.append(event)
+        self._progress.advance(self._task_id)
+        self._update_display()
+
+    def _update_display(self) -> None:
+        """Rebuild the live display with current stats."""
+        elapsed = time.monotonic() - self._start_time
+        processed = self._success_count + self._error_count
+        rate = processed / elapsed if elapsed > 0 else 0
+        remaining = (
+            (self._total_to_process - processed) / rate
+            if rate > 0 else 0
+        )
+
+        total_tok = self._total_tokens["input"] + self._total_tokens["output"]
+        cost = (
+            self._total_tokens["input"]
+            * self._config.pricing.input_per_million / 1_000_000
+            + self._total_tokens["output"]
+            * self._config.pricing.output_per_million / 1_000_000
+        )
+
+        # Build recent events text
+        lines = []
+        for ev in self._recent_events:
+            short_id = ev.doc_id[:12] + "..." if len(ev.doc_id) > 12 else ev.doc_id
+            if ev.status == "success":
+                duration_s = ev.duration_ms / 1000
+                lines.append(f"  [{ev.sequence_number}] {short_id} ✓ {duration_s:.1f}s")
+            else:
+                lines.append(
+                    f"  [{ev.sequence_number}] {short_id} ✗ {ev.error_type}"
+                )
+
+        recent_text = "\n".join(lines) if lines else ""
+
+        stats_line = (
+            f" ✓ {self._success_count} ok | "
+            f"✗ {self._error_count} err | "
+            f"{rate:.1f} docs/s | "
+            f"~{remaining:.0f}s left"
+        )
+        cost_line = f" {total_tok:,} tokens | ~${cost:.2f} so far"
+
+        from rich.text import Text as RichText
+        from rich.panel import Panel as RichPanel
+        from rich.console import Group
+
+        display = Group(
+            self._progress,
+            RichPanel(
+                RichText(recent_text) if recent_text else RichText(""),
+                title="Recent",
+                expand=False,
+            ),
+            RichText(stats_line),
+            RichText(cost_line),
+        )
+        self._live.update(display)
+
+    def __enter__(self):
+        self._start_time = time.monotonic()
+        self._live.start()
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self._live.stop()
+        return False
