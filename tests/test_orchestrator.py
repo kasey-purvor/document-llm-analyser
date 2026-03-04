@@ -311,3 +311,97 @@ class TestPreflight:
             assert result.cost_estimate.estimated_output_tokens == 200
         finally:
             orch.close()
+
+    def test_version_status_no_existing_results(self, test_db, monkeypatch):
+        config = _minimal_config(test_db.name)
+        monkeypatch.setenv("TEST_MONGO_URI", "mongodb://localhost:27017")
+        _insert_docs(test_db, "test_docs", [{"title": "Doc A"}])
+
+        orch = Orchestrator(config, "# test config")
+        try:
+            result = orch.preflight()
+            vs = result.version_status
+            assert vs.has_existing_results is False
+            assert vs.latest_run_number is None
+            assert vs.config_changed is False
+            assert vs.next_run_number == 1
+        finally:
+            orch.close()
+
+    def test_version_status_existing_same_config(self, test_db, monkeypatch):
+        config = _minimal_config(test_db.name)
+        monkeypatch.setenv("TEST_MONGO_URI", "mongodb://localhost:27017")
+        doc_ids = _insert_docs(test_db, "test_docs", [{"title": "Doc A"}])
+        # Simulate existing run_1 result with matching config hash
+        test_db["test_docs"].update_one(
+            {"_id": ObjectId(doc_ids[0])},
+            {"$set": {
+                f"_analysis.test-analysis.run_1": {
+                    "status": "success",
+                    "config_hash": config.analysis_hash(),
+                },
+            }},
+        )
+
+        orch = Orchestrator(config, "# test config")
+        try:
+            result = orch.preflight()
+            vs = result.version_status
+            assert vs.has_existing_results is True
+            assert vs.latest_run_number == 1
+            assert vs.config_changed is False
+            assert vs.next_run_number == 2
+        finally:
+            orch.close()
+
+    def test_version_status_existing_changed_config(self, test_db, monkeypatch):
+        config = _minimal_config(test_db.name)
+        monkeypatch.setenv("TEST_MONGO_URI", "mongodb://localhost:27017")
+        doc_ids = _insert_docs(test_db, "test_docs", [{"title": "Doc A"}])
+        # Simulate existing run with a DIFFERENT config hash
+        test_db["test_docs"].update_one(
+            {"_id": ObjectId(doc_ids[0])},
+            {"$set": {
+                f"_analysis.test-analysis.run_1": {
+                    "status": "success",
+                    "config_hash": "different_hash_value",
+                },
+            }},
+        )
+
+        orch = Orchestrator(config, "# test config")
+        try:
+            result = orch.preflight()
+            vs = result.version_status
+            assert vs.has_existing_results is True
+            assert vs.config_changed is True
+            assert vs.next_run_number == 2
+        finally:
+            orch.close()
+
+    def test_zero_documents_raises(self, test_db, monkeypatch):
+        config = _minimal_config(test_db.name)
+        monkeypatch.setenv("TEST_MONGO_URI", "mongodb://localhost:27017")
+        # Empty collection — no documents inserted
+
+        orch = Orchestrator(config, "# test config")
+        try:
+            with pytest.raises(ValueError, match="No documents match"):
+                orch.preflight()
+        finally:
+            orch.close()
+
+    def test_array_in_path_raises(self, test_db, monkeypatch):
+        config = _minimal_config(test_db.name, fields=["metadata.tags.name"])
+        monkeypatch.setenv("TEST_MONGO_URI", "mongodb://localhost:27017")
+        # tags is an array — array in mid-path
+        _insert_docs(test_db, "test_docs", [
+            {"metadata": {"tags": [{"name": "env"}, {"name": "law"}]}},
+        ])
+
+        orch = Orchestrator(config, "# test config")
+        try:
+            with pytest.raises(ValueError, match="Array found at"):
+                orch.preflight()
+        finally:
+            orch.close()
