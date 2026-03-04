@@ -261,3 +261,64 @@ def test_resume(test_db, tmp_path, monkeypatch):
     assert agg["success_count"] == 2
     assert agg["error_count"] == 0
     assert agg["document_count"] == 5
+
+
+# ---------------------------------------------------------------------------
+# Scenario 4: Context length exceeded
+# ---------------------------------------------------------------------------
+
+def test_context_length_exceeded(test_db, tmp_path, monkeypatch):
+    """Oversized document gets non-retriable error, others succeed normally."""
+    # --- Setup ---
+    monkeypatch.setenv("TEST_MONGO_URI", "mongodb://localhost:27017")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("builtins.input", lambda _: "y")
+
+    analysis_key = "e2e-context"
+    collection_name = "docs"
+
+    # 3 normal docs + 1 oversized (~1M chars, well beyond 128k context window)
+    docs = _test_docs()
+    docs.append({
+        "title": "Oversized Document",
+        "category": "test",
+        "content": "x " * 500_000,
+    })
+    insert_result = test_db[collection_name].insert_many(docs)
+    doc_ids = [str(oid) for oid in insert_result.inserted_ids]
+    oversized_id = doc_ids[-1]
+    normal_ids = doc_ids[:-1]
+
+    config = _base_config(test_db.name, collection_name, analysis_key)
+    config_path = _write_config(config, tmp_path)
+
+    # --- Run ---
+    main(["--config", str(config_path)])
+
+    # --- Verify: normal docs succeeded ---
+    for doc_id in normal_ids:
+        doc = test_db[collection_name].find_one({"_id": ObjectId(doc_id)})
+        run_data = doc["_analysis"][analysis_key]["run_1"]
+        assert run_data["status"] == "success"
+        assert "doc_type" in run_data["result"]
+
+    # --- Verify: oversized doc failed with context_length_exceeded ---
+    oversized_doc = test_db[collection_name].find_one(
+        {"_id": ObjectId(oversized_id)}
+    )
+    run_data = oversized_doc["_analysis"][analysis_key]["run_1"]
+    assert run_data["status"] == "error"
+    assert run_data["error"]["type"] == "context_length_exceeded"
+    assert run_data["error"]["retriable"] is False
+    assert run_data["error"]["attempts"] == 1  # No retries wasted
+
+    # --- Verify: run completed normally (not fatal) ---
+    # All 4 docs have results (3 success + 1 error)
+    run_dir = tmp_path / "output" / analysis_key / "run_1"
+    result_files = list((run_dir / "results").glob("*.json"))
+    assert len(result_files) == 4
+
+    # --- Verify aggregation ---
+    agg = json.loads((run_dir / "aggregation.json").read_text())
+    assert agg["success_count"] == 3
+    assert agg["error_count"] == 1
