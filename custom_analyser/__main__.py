@@ -1,9 +1,6 @@
 """Entry point for python -m custom_analyser."""
 
-
-def main():
-    print("custom_analyser - not yet implemented")
-
+from custom_analyser.cli import main
 
 if __name__ == "__main__":
     main()
