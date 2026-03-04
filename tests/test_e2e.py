@@ -157,3 +157,32 @@ def test_happy_path(test_db, tmp_path, monkeypatch):
     # All doc_type values must be from the enum
     for val in agg["value_counts"]["doc_type"]:
         assert val in ("legal", "technical", "general")
+
+
+# ---------------------------------------------------------------------------
+# Scenario 2: Dry run
+# ---------------------------------------------------------------------------
+
+def test_dry_run(test_db, tmp_path, monkeypatch):
+    """Dry run: previews analysis without LLM calls, writes, or side effects."""
+    # --- Setup ---
+    monkeypatch.setenv("TEST_MONGO_URI", "mongodb://localhost:27017")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("builtins.input", lambda _: "y")
+
+    analysis_key = "e2e-dryrun"
+    collection_name = "docs"
+    test_db[collection_name].insert_many(_test_docs())
+
+    config = _base_config(test_db.name, collection_name, analysis_key)
+    config_path = _write_config(config, tmp_path)
+
+    # --- Run with --dry-run ---
+    main(["--config", str(config_path), "--dry-run"])
+
+    # --- Verify no MongoDB writes ---
+    for doc in test_db[collection_name].find():
+        assert "_analysis" not in doc
+
+    # --- Verify no disk output ---
+    assert not (tmp_path / "output").exists()
