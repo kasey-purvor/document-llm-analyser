@@ -60,6 +60,14 @@ class TestAutoAggregation:
         assert "reasoning" in result["field_discovery"]
         assert "reasoning" not in result["value_counts"]
 
+    def test_high_cardinality_stores_unique_count(self):
+        """High-cardinality fields store unique_count in field_discovery."""
+        results = [{"reasoning": f"unique_value_{i}"} for i in range(50)]
+        result = aggregate(results=results, run_number=1, total_count=50, error_count=0)
+
+        fd = result["field_discovery"]["reasoning"]
+        assert fd["unique_count"] == 50
+
     def test_numeric_stats(self):
         results = [
             {"confidence": 0.65},

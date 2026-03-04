@@ -10,6 +10,7 @@ from pathlib import Path
 import pymongo.errors
 import yaml
 from pydantic import ValidationError
+from yaml import YAMLError
 from rich.console import Console
 
 from custom_analyser.config import Config
@@ -95,23 +96,29 @@ def _confirm(message: str) -> bool:
     return response.strip().lower() == "y"
 
 
+_OPERATIONAL_KEYS = frozenset({"processing", "logging", "pricing"})
+
+
 def _display_config_diff(
     old_snapshot: dict, current_config: dict, *, console=None,
 ) -> None:
     """Display changed analysis-affecting config fields as before/after pairs.
 
-    Compares two config dicts (already filtered to analysis-affecting fields
-    by the caller — the audit client stores config_snapshot as model_dump()).
-    Walks top-level keys. For nested dicts, compares the whole subtree.
+    Compares two config dicts, filtering out operational keys (processing,
+    logging, pricing) that don't affect analysis results.  Walks top-level
+    keys. For nested dicts, compares the whole subtree.
 
     Args:
         old_snapshot: Previous run's config snapshot (from audit).
-        current_config: Current config (model_dump filtered to hashed fields).
+        current_config: Current config (model_dump or similar).
         console: Rich console for output (injectable for testing).
     """
     console = console or Console()
 
-    all_keys = sorted(set(list(old_snapshot.keys()) + list(current_config.keys())))
+    all_keys = sorted(
+        set(list(old_snapshot.keys()) + list(current_config.keys()))
+        - _OPERATIONAL_KEYS
+    )
 
     changes = []
     for key in all_keys:
@@ -484,10 +491,13 @@ def _display_final_summary(
 
             else:
                 # High cardinality or no special handling
+                uc = info.get("unique_count", count)
                 console.print(
                     f" [bold]{field_name}[/bold] "
-                    f"({count}/{success_count} — {pct:.0f}%): "
-                    f"see output file"
+                    f"({uc} unique values, {count}/{success_count} — {pct:.0f}%):"
+                )
+                console.print(
+                    "   \\[high cardinality - see output file]"
                 )
                 console.print()
 
@@ -537,6 +547,14 @@ class ProgressDisplay:
 
         # Rich components
         from rich.progress import Progress, BarColumn, TextColumn
+        from rich.text import Text as RichText
+        from rich.panel import Panel as RichPanel
+        from rich.console import Group
+        from rich.live import Live
+
+        self._RichText = RichText
+        self._RichPanel = RichPanel
+        self._Group = Group
 
         self._progress = Progress(
             TextColumn("[progress.description]{task.description}"),
@@ -547,8 +565,6 @@ class ProgressDisplay:
         self._task_id = self._progress.add_task(
             "Progress", total=bar_total, completed=skipped,
         )
-
-        from rich.live import Live
 
         self._live = Live(self._progress, refresh_per_second=4)
 
@@ -608,19 +624,15 @@ class ProgressDisplay:
         )
         cost_line = f" {total_tok:,} tokens | ~${cost:.2f} so far"
 
-        from rich.text import Text as RichText
-        from rich.panel import Panel as RichPanel
-        from rich.console import Group
-
-        display = Group(
+        display = self._Group(
             self._progress,
-            RichPanel(
-                RichText(recent_text) if recent_text else RichText(""),
+            self._RichPanel(
+                self._RichText(recent_text) if recent_text else self._RichText(""),
                 title="Recent",
                 expand=False,
             ),
-            RichText(stats_line),
-            RichText(cost_line),
+            self._RichText(stats_line),
+            self._RichText(cost_line),
         )
         self._live.update(display)
 
@@ -683,7 +695,6 @@ def main(argv: list[str] | None = None) -> None:
             preflight.version_status, args, orchestrator, config,
             console=console,
         )
-        run_mode.dry_run = args.dry_run
 
         # Display pre-flight summary
         _display_preflight(config, preflight, run_mode, console=console)
@@ -720,6 +731,10 @@ def main(argv: list[str] | None = None) -> None:
 
     except FileNotFoundError:
         console.print(f"[red]Error:[/red] Config file not found: {args.config}")
+        sys.exit(1)
+
+    except YAMLError as e:
+        console.print(f"[red]Error:[/red] Malformed YAML in config file: {e}")
         sys.exit(1)
 
     except ValidationError as e:

@@ -111,6 +111,10 @@ def aggregate(
                 counts[str_v] = counts.get(str_v, 0) + 1
             if not skip:
                 value_counts[field] = counts
+            else:
+                # High cardinality — count all unique values for display
+                all_unique = {str(v) if not isinstance(v, str) else v for v in values}
+                field_discovery[field]["unique_count"] = len(all_unique)
 
     custom = None
     if custom_aggregations:

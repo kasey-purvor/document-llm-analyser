@@ -190,6 +190,30 @@ class TestDisplayConfigDiff:
         output = buf.getvalue()
         assert "llm" in output
 
+    def test_excludes_operational_fields(self):
+        """Operational fields (processing, logging, pricing) are excluded."""
+        from custom_analyser.cli import _display_config_diff
+        old = {
+            "prompt": "same",
+            "processing": {"max_workers": 4},
+            "logging": {"level": "INFO"},
+            "pricing": {"input_per_million": 3.0},
+        }
+        new = {
+            "prompt": "same",
+            "processing": {"max_workers": 8},
+            "logging": {"level": "DEBUG"},
+            "pricing": {"input_per_million": 5.0},
+        }
+        buf = StringIO()
+        console = Console(file=buf, no_color=True, width=80)
+        _display_config_diff(old, new, console=console)
+        output = buf.getvalue()
+        # Operational fields should NOT appear in diff
+        assert "processing" not in output
+        assert "logging" not in output
+        assert "pricing" not in output
+
 
 # ---------------------------------------------------------------------------
 # Task 5: _resolve_run_mode()
@@ -846,7 +870,7 @@ class TestDisplayFinalSummary:
         assert "output/classification_v1/run_1" in output
 
     def test_high_cardinality_field(self):
-        """Fields with no value_counts or numeric_stats show see-output note."""
+        """High-cardinality field shows unique count and design.md format."""
         from custom_analyser.cli import _display_final_summary
         buf = StringIO()
         console = Console(file=buf, no_color=True, width=80)
@@ -854,7 +878,7 @@ class TestDisplayFinalSummary:
         result = _make_run_result()
         aggregation = _make_aggregation(
             field_discovery={
-                "reasoning": {"count": 89, "percentage": 100.0},
+                "reasoning": {"count": 89, "percentage": 100.0, "unique_count": 89},
             },
             value_counts={},
             numeric_stats={},
@@ -864,6 +888,9 @@ class TestDisplayFinalSummary:
         output = buf.getvalue()
 
         assert "reasoning" in output
+        assert "89 unique" in output
+        assert "high cardinality" in output
+        assert "see output file" in output
 
 
 # ---------------------------------------------------------------------------
@@ -1059,4 +1086,55 @@ class TestMain:
                     mock_orch.preflight.side_effect = ValueError("no docs")
                     with pytest.raises(SystemExit):
                         main(["--config", str(config_path)])
+                    mock_orch.close.assert_called_once()
+
+    def test_malformed_yaml_clean_message(self, tmp_path, capsys):
+        """Malformed YAML shows clean error, no traceback."""
+        from custom_analyser.cli import main
+
+        config_path = tmp_path / "config.yaml"
+        config_path.write_text("key: [invalid")
+
+        with pytest.raises(SystemExit) as exc_info:
+            main(["--config", str(config_path)])
+        assert exc_info.value.code != 0
+        captured = capsys.readouterr()
+        assert "yaml" in captured.out.lower() or "parse" in captured.out.lower()
+
+    def test_happy_path_calls_run_with_correct_args(self, tmp_path):
+        """Normal flow calls orchestrator.run() with RunMode arguments."""
+        from custom_analyser.cli import main
+
+        config_path = tmp_path / "config.yaml"
+        config_path.write_text("analysis_key: test")
+
+        with patch("custom_analyser.cli.yaml") as mock_yaml:
+            mock_yaml.safe_load.return_value = {"analysis_key": "test"}
+            with patch("custom_analyser.cli.Config") as mock_config_cls:
+                config = _make_config_mock()
+                mock_config_cls.model_validate.return_value = config
+                with patch("custom_analyser.cli.Orchestrator") as mock_orch_cls:
+                    mock_orch = MagicMock()
+                    mock_orch_cls.return_value = mock_orch
+                    mock_orch.preflight.return_value = _make_preflight()
+                    mock_orch.run.return_value = (
+                        _make_run_result(),
+                        _make_aggregation(),
+                    )
+                    with patch("custom_analyser.cli._display_preflight"):
+                        with patch("custom_analyser.cli._confirm", return_value=True):
+                            with patch("custom_analyser.cli.ProgressDisplay") as mock_pd:
+                                mock_pd_inst = MagicMock()
+                                mock_pd.return_value = mock_pd_inst
+                                mock_pd_inst.__enter__ = MagicMock(return_value=mock_pd_inst)
+                                mock_pd_inst.__exit__ = MagicMock(return_value=False)
+                                with patch("custom_analyser.cli._display_final_summary"):
+                                    main(["--config", str(config_path)])
+
+                    # run() was called
+                    mock_orch.run.assert_called_once()
+                    call_kwargs = mock_orch.run.call_args
+                    # First positional arg is run_number
+                    assert call_kwargs[0][0] == 1
+                    # close() always called
                     mock_orch.close.assert_called_once()

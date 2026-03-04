@@ -2,7 +2,7 @@
 
 **Sprint Folder:** `.context/sprints/2026-02-25-custom-analyser/`
 **Last Updated:** 2026-03-04
-**Updated By:** Junior Developer (chunk 7 complete)
+**Updated By:** Implementer (chunk 7 review fixes complete)
 **Sprint Goal:** Build the custom analyser CLI tool from design spec to working software
 
 ## Status
@@ -19,18 +19,28 @@
 | 04 — LLM Communication Layer | [04-llm-communication-layer.md](implementation/04-llm-communication-layer.md) | ✅ Complete | ✅1-7 |
 | 05 — Output & Monitoring | [05-output-monitoring.md](implementation/05-output-monitoring.md) | ✅ Complete | ✅1-8 |
 | 06 — Orchestrator | [06-orchestrator.md](implementation/06-orchestrator.md) | ✅ Complete | ✅1-9 |
-| 07 — CLI & Console Interface | [07-cli-console-interface.md](implementation/07-cli-console-interface.md) | ✅ Complete | ✅1-9 |
+| 07 — CLI & Console Interface | [07-cli-console-interface.md](implementation/07-cli-console-interface.md) | ✅ Complete + Reviewed | ✅1-9 |
 | A — End-to-End Tests | — | 🔄 Scoped, awaiting chunk 7 | |
 
 ## Current Work
 
-**Chunk:** 07 — CLI & Console Interface — ✅ Complete
-**Tests:** 289 total passing (69 new CLI tests + 220 existing)
+**Chunk:** 07 — CLI & Console Interface — ✅ Complete + Reviewed
+**Tests:** 293 total passing (73 new CLI/aggregator tests + 220 existing)
 **Deliverables:**
 - `custom_analyser/cli.py` — RunMode dataclass, _parse_args, _confirm, _display_config_diff, _resolve_run_mode, _display_preflight, _format_duration, _display_final_summary, ProgressDisplay class, main()
 - `custom_analyser/__main__.py` — Rewritten to import and call cli.main()
 - `custom_analyser/orchestrator.py` — Added PreflightResult.sample_documents/sample_prompt, RunResult.status
-- `tests/test_cli.py` — 69 tests across 7 test classes (TestParseArgs, TestConfirm, TestDisplayConfigDiff, TestResolveRunMode, TestDisplayPreflight, TestDisplayFinalSummary, TestProgressDisplay, TestMain)
+- `custom_analyser/result_aggregator.py` — Added unique_count to field_discovery for high-cardinality fields
+- `tests/test_cli.py` — 73 tests across 8 test classes (TestParseArgs, TestConfirm, TestDisplayConfigDiff, TestResolveRunMode, TestDisplayPreflight, TestDisplayFinalSummary, TestProgressDisplay, TestMain)
+- `tests/test_result_aggregator.py` — 1 new test (test_high_cardinality_stores_unique_count)
+
+**Review fixes applied (6):**
+1. `yaml.YAMLError` catch added to `main()` — malformed YAML now shows clean error message
+2. `_display_config_diff` filters out operational keys (processing, logging, pricing) via `_OPERATIONAL_KEYS` frozenset
+3. Removed redundant `run_mode.dry_run = args.dry_run` in `main()` — `_resolve_run_mode` already sets it
+4. Moved 3 local imports (`RichText`, `RichPanel`, `Group`) out of `_update_display()` hot path into `__init__`
+5. High-cardinality field display matches design.md: `(N unique values, count/total — pct%)` + `[high cardinality - see output file]`
+6. `result_aggregator.aggregate()` stores `unique_count` in `field_discovery` for high-cardinality fields
 
 ### Previous Chunk (06 — Orchestrator)
 Complete + Reviewed. 41 orchestrator tests, 220 total passing. 4 post-review fixes applied.
@@ -49,6 +59,7 @@ Complete + Reviewed. 41 orchestrator tests, 220 total passing. 4 post-review fix
 | C6 9.1 | `audit_client.update_run_record` used `update_one({analysis_key, run_number})` — in resume scenario two records share the same key pair, so `update_one` hit the wrong record. Fixed by adding `status: "running"` to the filter. All 8 existing audit_client tests still pass. |
 | C7 6.4 | Tests used `Console(file=buf, no_color=True, width=80)` instead of `force_terminal=True` as plan specified. Rich's `force_terminal=True` injects ANSI escape codes that split strings, breaking string assertions. `no_color=True` produces clean output. |
 | C7 8.3 | Moved `Path`, `yaml`, `ValidationError`, `pymongo.errors`, `Console`, `Config`, `Orchestrator` imports to module top-level (plan had them as lazy imports inside `main()`). This also removed 4 redundant lazy `from rich.console import Console` inside display functions. |
+| C7 review | Six review fixes: (1) Added `except YAMLError` to `main()` — malformed YAML showed raw traceback. (2) `_display_config_diff` filters operational keys via `_OPERATIONAL_KEYS` frozenset. (3) Removed redundant `run_mode.dry_run = args.dry_run` — `_resolve_run_mode` already sets it. (4) Moved 3 local imports from `_update_display()` hot path into `__init__` as `self._RichText`, `self._RichPanel`, `self._Group`. (5) High-cardinality display matches design.md: `(N unique values, count/total — pct%)` + `[high cardinality - see output file]`. (6) `result_aggregator.aggregate()` stores `unique_count` in `field_discovery` for high-cardinality fields. 4 new tests (1 aggregator + 3 CLI). |
 
 ## Blockers
 
@@ -56,13 +67,8 @@ Complete + Reviewed. 41 orchestrator tests, 220 total passing. 4 post-review fix
 
 ## Notes for Next Session
 
-- Chunks 01–07 complete — 289 tests passing (220 existing + 69 new CLI tests: 13 parse_args + 5 confirm + 5 config_diff + 16 resolve_run_mode + 7 display_preflight + 9 display_final_summary + 6 progress_display + 8 (2 new orchestrator) + 6 main)
-- Chunk 07 deliverables: cli.py (RunMode, _parse_args, _confirm, _display_config_diff, _resolve_run_mode, _display_preflight, _format_duration, _display_final_summary, ProgressDisplay, main). __main__.py rewritten. orchestrator.py additions (PreflightResult.sample_documents/sample_prompt, RunResult.status).
-- Chunk 07 deviations: Console no_color=True instead of force_terminal=True for test assertions. Top-level imports instead of lazy imports in main().
-- Previous: Chunks 01–06 had 220 tests passing
-- Chunk 06 deliverables: orchestrator.py (5 dataclasses: CostEstimate, VersionStatus, PreflightResult, ProgressEvent, RunResult; 2 helpers: _extract_fields_from_sample, _check_array_in_path; Orchestrator class with __init__, close, preflight, get_resume_statuses, get_config_snapshot, get_run_metadata, run). Also fixed audit_client.update_run_record to filter on status="running".
-- Chunk 06 deviations: ProgressEvent.error_type field added (plan-anticipated), SIGINT MockTransport double-wrapping fix, SIGINT run_status "interrupted" fix, audit_client.update_run_record status filter fix
-- Chunk 06 post-review cleanup: removed dead alias, replaced custom _take with islice, fixed PreflightResult type annotation, consolidated retry backoff code. Deferred: disk read-back for aggregation (perf, not correctness).
-- Chunk 05 code review: approved, no critical/important issues. 3 minor observations (FailureDetector None error_type edge case, Counter key accumulation over long runs, import placement in test file). No deviations from plan.
-- Chunk 04 review deferred items (non-blocking): context-length check not gated to 400 (more defensive as-is), `_PROVIDER_BASE_URLS` empty-string fallback dead code (Pydantic validates provider), concurrency test only checks no crash, factory tests assert on private `_base_url`
-- C3 non-blocking items still outstanding: `_extract_field` null ambiguity, `AuditClient.create_run_record` input mutation, `sample_documents` returns ObjectId in `_id`
+- **Chunks 01–07 all complete + reviewed** — 293 tests passing, 0 failures
+- Next: Chunk A (End-to-End Tests) — scoped in PLAN.md, awaiting planning
+- Chunk 07 review findings addressed: yaml error handling, config diff filtering, high-cardinality display, aggregator unique_count
+- Chunk 07 deviations: Console no_color=True instead of force_terminal=True for test assertions. Top-level imports instead of lazy imports in main(). Review fixes imported YAMLError directly to avoid mock conflicts.
+- Review items deferred (non-blocking, all chunks): `_extract_field` null ambiguity (C3), `AuditClient.create_run_record` input mutation (C3), `sample_documents` returns ObjectId in `_id` (C3), context-length check gating (C4), `_PROVIDER_BASE_URLS` dead code (C4), disk read-back for aggregation (C6 perf)
