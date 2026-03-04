@@ -228,3 +228,27 @@ class Orchestrator:
             cost_estimate=cost_estimate,
             version_status=version_status,
         )
+
+    def get_resume_statuses(self, run_key: str) -> dict[str, str | None]:
+        """Get per-document processing status for resume mode.
+
+        Thin wrapper around DocumentClient. Called by CLI only in resume mode.
+        """
+        return self._doc_client.get_resume_statuses(
+            self._config.analysis_key, run_key, self._config.selection.query
+        )
+
+    def get_config_snapshot(self, run_number: int) -> dict | None:
+        """Get the full config snapshot for a specific run.
+
+        Used by CLI for resume config mismatch diff display.
+        """
+        return self._audit_client.get_config_snapshot(
+            self._config.analysis_key, run_number
+        )
+
+    def get_run_metadata(self, run_number: int) -> dict | None:
+        """Get run metadata for overwrite confirmation display."""
+        return self._audit_client.get_run_metadata(
+            self._config.analysis_key, run_number
+        )

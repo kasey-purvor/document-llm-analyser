@@ -405,3 +405,91 @@ class TestPreflight:
                 orch.preflight()
         finally:
             orch.close()
+
+
+class TestThinWrappers:
+    """Orchestrator exposes audit/document client methods without leaking internals."""
+
+    def test_get_resume_statuses(self, test_db, monkeypatch):
+        config = _minimal_config(test_db.name)
+        monkeypatch.setenv("TEST_MONGO_URI", "mongodb://localhost:27017")
+        doc_ids = _insert_docs(test_db, "test_docs", [
+            {"title": "Doc A"},
+            {"title": "Doc B"},
+            {"title": "Doc C"},
+        ])
+        # Simulate run_1: Doc A success, Doc B error, Doc C unprocessed
+        test_db["test_docs"].update_one(
+            {"_id": ObjectId(doc_ids[0])},
+            {"$set": {"_analysis.test-analysis.run_1.status": "success"}},
+        )
+        test_db["test_docs"].update_one(
+            {"_id": ObjectId(doc_ids[1])},
+            {"$set": {"_analysis.test-analysis.run_1.status": "error"}},
+        )
+
+        orch = Orchestrator(config, "# test config")
+        try:
+            statuses = orch.get_resume_statuses("run_1")
+            assert statuses[doc_ids[0]] == "success"
+            assert statuses[doc_ids[1]] == "error"
+            assert statuses[doc_ids[2]] is None
+        finally:
+            orch.close()
+
+    def test_get_config_snapshot(self, test_db, monkeypatch):
+        config = _minimal_config(test_db.name)
+        monkeypatch.setenv("TEST_MONGO_URI", "mongodb://localhost:27017")
+        # Insert an audit record with a config snapshot
+        test_db["_analysis_runs"].insert_one({
+            "analysis_key": "test-analysis",
+            "run_number": 1,
+            "config_snapshot": {"prompt": "original prompt"},
+        })
+
+        orch = Orchestrator(config, "# test config")
+        try:
+            snapshot = orch.get_config_snapshot(1)
+            assert snapshot == {"prompt": "original prompt"}
+        finally:
+            orch.close()
+
+    def test_get_config_snapshot_not_found(self, test_db, monkeypatch):
+        config = _minimal_config(test_db.name)
+        monkeypatch.setenv("TEST_MONGO_URI", "mongodb://localhost:27017")
+
+        orch = Orchestrator(config, "# test config")
+        try:
+            assert orch.get_config_snapshot(99) is None
+        finally:
+            orch.close()
+
+    def test_get_run_metadata(self, test_db, monkeypatch):
+        config = _minimal_config(test_db.name)
+        monkeypatch.setenv("TEST_MONGO_URI", "mongodb://localhost:27017")
+        test_db["_analysis_runs"].insert_one({
+            "analysis_key": "test-analysis",
+            "run_number": 1,
+            "status": "completed",
+            "counts": {"total": 10, "success": 9, "error": 1, "skipped": 0},
+            "started_at": "2026-03-01T10:00:00Z",
+            "completed_at": "2026-03-01T10:05:00Z",
+        })
+
+        orch = Orchestrator(config, "# test config")
+        try:
+            meta = orch.get_run_metadata(1)
+            assert meta["status"] == "completed"
+            assert meta["counts"]["success"] == 9
+        finally:
+            orch.close()
+
+    def test_get_run_metadata_not_found(self, test_db, monkeypatch):
+        config = _minimal_config(test_db.name)
+        monkeypatch.setenv("TEST_MONGO_URI", "mongodb://localhost:27017")
+
+        orch = Orchestrator(config, "# test config")
+        try:
+            assert orch.get_run_metadata(99) is None
+        finally:
+            orch.close()
