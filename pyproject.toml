@@ -26,3 +26,7 @@ include = ["custom_analyser*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+addopts = "-m 'not e2e'"
+markers = [
+    "e2e: End-to-end tests (require OPENAI_API_KEY and MongoDB)",
+]
