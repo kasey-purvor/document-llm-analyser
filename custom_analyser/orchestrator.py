@@ -1,7 +1,15 @@
 """Pipeline coordination — pre-flight checks, concurrent document processing."""
 
+import os
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
+
+import pymongo
+
+from custom_analyser.audit_client import AuditClient
+from custom_analyser.config import Config
+from custom_analyser.document_client import DocumentClient, FieldCoverage
 
 
 @dataclass
@@ -58,3 +66,32 @@ class RunResult:
     total_duration_seconds: float
     total_tokens: dict
     total_cost: float
+
+
+class Orchestrator:
+    """Pipeline coordinator — wires leaf components into pre-flight and run phases.
+
+    Constructor creates the MongoDB connection and internal clients.
+    preflight() gathers data for the CLI's pre-flight display.
+    run() processes documents with concurrent LLM calls.
+    close() tears down the MongoDB connection.
+
+    See architecture.md Section 2.5 for the CLI/Orchestrator separation.
+    """
+
+    def __init__(self, config: Config, config_yaml: str, *, base_dir: Path | None = None):
+        self._config = config
+        self._config_yaml = config_yaml
+        self._analysis_hash = config.analysis_hash()
+        self._base_dir = base_dir or Path.cwd()
+
+        connection_uri = os.environ[config.database.connection_env_var]
+        self._mongo_client = pymongo.MongoClient(connection_uri)
+        db = self._mongo_client[config.database.name]
+        self._doc_client = DocumentClient(db, config.database.collection)
+        self._audit_client = AuditClient(db)
+        self._audit_client.ensure_index()
+
+    def close(self) -> None:
+        """Close the MongoDB connection."""
+        self._mongo_client.close()

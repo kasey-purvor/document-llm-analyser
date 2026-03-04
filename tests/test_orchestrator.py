@@ -207,3 +207,34 @@ class TestDataContracts:
         )
         assert rr.success_count == 89
         assert rr.total_tokens["output"] == 18500
+
+
+class TestConstructor:
+    """Orchestrator creates MongoDB connection and internal clients."""
+
+    def test_constructor_and_close(self, test_db, monkeypatch):
+        config = _minimal_config(test_db.name)
+        monkeypatch.setenv("TEST_MONGO_URI", "mongodb://localhost:27017")
+
+        orch = Orchestrator(config, "# test config")
+        try:
+            # Constructor succeeded — connection established
+            assert orch is not None
+        finally:
+            orch.close()
+
+    def test_constructor_ensures_audit_index(self, test_db, monkeypatch):
+        config = _minimal_config(test_db.name)
+        monkeypatch.setenv("TEST_MONGO_URI", "mongodb://localhost:27017")
+
+        orch = Orchestrator(config, "# test config")
+        try:
+            # Verify audit index was created
+            indexes = test_db["_analysis_runs"].index_information()
+            compound_indexes = [
+                idx for idx in indexes.values()
+                if idx["key"] == [("analysis_key", 1), ("run_number", -1)]
+            ]
+            assert len(compound_indexes) == 1
+        finally:
+            orch.close()
