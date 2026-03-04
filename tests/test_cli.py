@@ -139,7 +139,7 @@ class TestDisplayConfigDiff:
         old = {"prompt": "old prompt", "fields": ["title"]}
         new = {"prompt": "new prompt", "fields": ["title"]}
         buf = StringIO()
-        console = Console(file=buf, force_terminal=True, width=80)
+        console = Console(file=buf, no_color=True, width=80)
         _display_config_diff(old, new, console=console)
         output = buf.getvalue()
         assert "prompt" in output
@@ -152,7 +152,7 @@ class TestDisplayConfigDiff:
         old = {"prompt": "same", "fields": ["title"]}
         new = {"prompt": "same", "fields": ["title"]}
         buf = StringIO()
-        console = Console(file=buf, force_terminal=True, width=80)
+        console = Console(file=buf, no_color=True, width=80)
         _display_config_diff(old, new, console=console)
         output = buf.getvalue()
         assert "prompt" not in output
@@ -163,7 +163,7 @@ class TestDisplayConfigDiff:
         old = {"prompt": "test"}
         new = {"prompt": "test", "output_schema": {"type": "string"}}
         buf = StringIO()
-        console = Console(file=buf, force_terminal=True, width=80)
+        console = Console(file=buf, no_color=True, width=80)
         _display_config_diff(old, new, console=console)
         output = buf.getvalue()
         assert "output_schema" in output
@@ -174,7 +174,7 @@ class TestDisplayConfigDiff:
         old = {"prompt": "test", "output_schema": {"type": "string"}}
         new = {"prompt": "test"}
         buf = StringIO()
-        console = Console(file=buf, force_terminal=True, width=80)
+        console = Console(file=buf, no_color=True, width=80)
         _display_config_diff(old, new, console=console)
         output = buf.getvalue()
         assert "output_schema" in output
@@ -185,7 +185,7 @@ class TestDisplayConfigDiff:
         old = {"llm": {"model_id": "gpt-4", "temperature": 0.0}}
         new = {"llm": {"model_id": "gpt-5", "temperature": 0.0}}
         buf = StringIO()
-        console = Console(file=buf, force_terminal=True, width=80)
+        console = Console(file=buf, no_color=True, width=80)
         _display_config_diff(old, new, console=console)
         output = buf.getvalue()
         assert "llm" in output
@@ -473,3 +473,394 @@ class TestResolveRunMode:
         assert "overwrite" in mode.cli_flags
         assert "dry_run" in mode.cli_flags
         assert "run" in mode.cli_flags
+
+
+# ---------------------------------------------------------------------------
+# Task 6: Display functions
+# ---------------------------------------------------------------------------
+
+from custom_analyser.orchestrator import (
+    CostEstimate,
+    PreflightResult,
+    ProgressEvent,
+    RunResult,
+)
+from custom_analyser.document_client import FieldCoverage
+
+
+def _make_preflight(**overrides) -> PreflightResult:
+    """Build a PreflightResult with sensible defaults."""
+    defaults = dict(
+        document_count=100,
+        field_coverage={
+            "title": FieldCoverage(
+                field="title", total_docs=100, docs_with_field=100, percentage=100.0,
+            ),
+        },
+        cost_estimate=CostEstimate(
+            sample_size=50,
+            avg_input_tokens=500,
+            estimated_output_tokens=200,
+            total_estimated_tokens=70000,
+            estimated_cost=0.45,
+        ),
+        version_status=VersionStatus(
+            has_existing_results=False,
+            latest_run_number=None,
+            config_changed=False,
+            next_run_number=1,
+        ),
+        sample_documents=[{"title": "Test Doc"}],
+        sample_prompt="Analyse this: Test Doc",
+    )
+    defaults.update(overrides)
+    return PreflightResult(**defaults)
+
+
+def _make_config_mock(
+    analysis_key="classification_v1",
+    db_name="my_db",
+    collection="my_col",
+    model_id="anthropic/claude-sonnet-4",
+    limit=100,
+):
+    """Build a mock config for display functions."""
+    config = MagicMock()
+    config.analysis_key = analysis_key
+    config.database.name = db_name
+    config.database.collection = collection
+    config.llm.model_id = model_id
+    config.selection.limit = limit
+    config.pricing.input_per_million = 3.0
+    config.pricing.output_per_million = 15.0
+    return config
+
+
+class TestDisplayPreflight:
+    """Pre-flight summary display."""
+
+    def test_shows_analysis_header(self):
+        """Displays ANALYSIS: {key} (run N) header."""
+        from custom_analyser.cli import _display_preflight
+        buf = StringIO()
+        console = Console(file=buf, no_color=True, width=80)
+        preflight = _make_preflight()
+        config = _make_config_mock()
+        mode = RunMode(run_number=1, cli_flags={}, dry_run=False)
+
+        _display_preflight(config, preflight, mode, console=console)
+        output = buf.getvalue()
+
+        assert "ANALYSIS" in output
+        assert "classification_v1" in output
+        assert "run 1" in output
+
+    def test_shows_source_and_document_count(self):
+        """Displays source database.collection and document count."""
+        from custom_analyser.cli import _display_preflight
+        buf = StringIO()
+        console = Console(file=buf, no_color=True, width=80)
+        preflight = _make_preflight()
+        config = _make_config_mock()
+        mode = RunMode(run_number=1, cli_flags={}, dry_run=False)
+
+        _display_preflight(config, preflight, mode, console=console)
+        output = buf.getvalue()
+
+        assert "my_db.my_col" in output
+        assert "100" in output
+
+    def test_shows_model_and_cost(self):
+        """Displays model and cost estimate."""
+        from custom_analyser.cli import _display_preflight
+        buf = StringIO()
+        console = Console(file=buf, no_color=True, width=80)
+        preflight = _make_preflight()
+        config = _make_config_mock()
+        mode = RunMode(run_number=1, cli_flags={}, dry_run=False)
+
+        _display_preflight(config, preflight, mode, console=console)
+        output = buf.getvalue()
+
+        assert "claude-sonnet-4" in output
+        assert "$0.45" in output
+
+    def test_omits_cost_when_zero(self):
+        """Cost line omitted when pricing rates are zero."""
+        from custom_analyser.cli import _display_preflight
+        buf = StringIO()
+        console = Console(file=buf, no_color=True, width=80)
+        preflight = _make_preflight(
+            cost_estimate=CostEstimate(
+                sample_size=50, avg_input_tokens=500,
+                estimated_output_tokens=200, total_estimated_tokens=70000,
+                estimated_cost=0.0,
+            ),
+        )
+        config = _make_config_mock()
+        config.pricing.input_per_million = 0.0
+        config.pricing.output_per_million = 0.0
+        mode = RunMode(run_number=1, cli_flags={}, dry_run=False)
+
+        _display_preflight(config, preflight, mode, console=console)
+        output = buf.getvalue()
+
+        assert "cost" not in output.lower() or "$0.00" not in output
+
+    def test_shows_field_coverage_below_100(self):
+        """Field coverage table shown when any field is below 100%."""
+        from custom_analyser.cli import _display_preflight
+        buf = StringIO()
+        console = Console(file=buf, no_color=True, width=80)
+        preflight = _make_preflight(
+            field_coverage={
+                "title": FieldCoverage(
+                    field="title", total_docs=100, docs_with_field=100,
+                    percentage=100.0,
+                ),
+                "jurisdiction": FieldCoverage(
+                    field="jurisdiction", total_docs=100, docs_with_field=95,
+                    percentage=95.0,
+                ),
+            },
+        )
+        config = _make_config_mock()
+        mode = RunMode(run_number=1, cli_flags={}, dry_run=False)
+
+        _display_preflight(config, preflight, mode, console=console)
+        output = buf.getvalue()
+
+        assert "jurisdiction" in output
+        assert "95" in output
+
+    def test_shows_resume_stats(self):
+        """Resume stats shown when resume_stats is present."""
+        from custom_analyser.cli import _display_preflight
+        buf = StringIO()
+        console = Console(file=buf, no_color=True, width=80)
+        preflight = _make_preflight()
+        config = _make_config_mock()
+        mode = RunMode(
+            run_number=1, cli_flags={}, dry_run=False,
+            resume_stats={"skip": 45, "retry": 3, "new": 2},
+            resumed_from_run_number=1,
+        )
+
+        _display_preflight(config, preflight, mode, console=console)
+        output = buf.getvalue()
+
+        assert "45" in output
+        assert "resume" in output.lower() or "complete" in output.lower()
+
+    def test_dry_run_shows_sample_documents(self):
+        """Dry-run mode shows sample documents and rendered prompt."""
+        from custom_analyser.cli import _display_preflight
+        buf = StringIO()
+        console = Console(file=buf, no_color=True, width=80)
+        preflight = _make_preflight(
+            sample_documents=[
+                {"title": "Doc A", "jurisdiction": "UK"},
+                {"title": "Doc B", "jurisdiction": "US"},
+            ],
+            sample_prompt="Classify this document:\ntitle: Doc A\njurisdiction: UK",
+        )
+        config = _make_config_mock()
+        mode = RunMode(run_number=1, cli_flags={}, dry_run=True)
+
+        _display_preflight(config, preflight, mode, console=console)
+        output = buf.getvalue()
+
+        assert "Doc A" in output
+        assert "Classify this document" in output
+
+
+# ---------------------------------------------------------------------------
+# Task 6 continued: _display_final_summary
+# ---------------------------------------------------------------------------
+
+
+def _make_run_result(**overrides) -> RunResult:
+    """Build a RunResult with sensible defaults."""
+    defaults = dict(
+        run_number=1,
+        success_count=89,
+        error_count=1,
+        skipped_count=10,
+        total_duration_seconds=165.0,
+        total_tokens={"input": 120000, "output": 23500},
+        total_cost=0.45,
+        status="completed",
+    )
+    defaults.update(overrides)
+    return RunResult(**defaults)
+
+
+def _make_aggregation(**overrides) -> dict:
+    """Build an AggregationSummary dict with sensible defaults."""
+    defaults = {
+        "run_number": 1,
+        "document_count": 100,
+        "success_count": 89,
+        "error_count": 1,
+        "field_discovery": {
+            "doc_type": {"count": 89, "percentage": 100.0},
+            "confidence": {"count": 89, "percentage": 100.0},
+        },
+        "value_counts": {
+            "doc_type": {
+                "regulation": 45,
+                "statute": 25,
+                "guidance": 14,
+                "other": 5,
+            },
+        },
+        "numeric_stats": {
+            "confidence": {"min": 0.65, "max": 0.98, "mean": 0.87},
+        },
+        "custom": None,
+    }
+    defaults.update(overrides)
+    return defaults
+
+
+class TestDisplayFinalSummary:
+    """Final summary display after run completion."""
+
+    def test_shows_complete_header(self):
+        """Completed run shows COMPLETE header."""
+        from custom_analyser.cli import _display_final_summary
+        buf = StringIO()
+        console = Console(file=buf, no_color=True, width=80)
+        config = _make_config_mock()
+        result = _make_run_result(status="completed")
+
+        _display_final_summary(config, result, None, console=console)
+        output = buf.getvalue()
+
+        assert "COMPLETE" in output
+        assert "classification_v1" in output
+
+    def test_shows_interrupted_header(self):
+        """Interrupted run shows INTERRUPTED header + resume hint."""
+        from custom_analyser.cli import _display_final_summary
+        buf = StringIO()
+        console = Console(file=buf, no_color=True, width=80)
+        config = _make_config_mock()
+        result = _make_run_result(status="interrupted")
+
+        _display_final_summary(config, result, None, console=console)
+        output = buf.getvalue()
+
+        assert "INTERRUPTED" in output
+        assert "--resume" in output
+
+    def test_shows_result_counts(self):
+        """Displays success, error, and skipped counts."""
+        from custom_analyser.cli import _display_final_summary
+        buf = StringIO()
+        console = Console(file=buf, no_color=True, width=80)
+        config = _make_config_mock()
+        result = _make_run_result()
+
+        _display_final_summary(config, result, None, console=console)
+        output = buf.getvalue()
+
+        assert "89" in output
+        assert "1" in output  # error
+
+    def test_shows_duration_and_rate(self):
+        """Displays duration and docs/min rate."""
+        from custom_analyser.cli import _display_final_summary
+        buf = StringIO()
+        console = Console(file=buf, no_color=True, width=80)
+        config = _make_config_mock()
+        result = _make_run_result(
+            total_duration_seconds=165.0,
+            success_count=89,
+            error_count=1,
+            skipped_count=10,
+        )
+
+        _display_final_summary(config, result, None, console=console)
+        output = buf.getvalue()
+
+        assert "2m" in output or "165" in output
+
+    def test_shows_aggregation_value_counts(self):
+        """Aggregation section shows value distribution."""
+        from custom_analyser.cli import _display_final_summary
+        buf = StringIO()
+        console = Console(file=buf, no_color=True, width=80)
+        config = _make_config_mock()
+        result = _make_run_result()
+        aggregation = _make_aggregation()
+
+        _display_final_summary(config, result, aggregation, console=console)
+        output = buf.getvalue()
+
+        assert "doc_type" in output
+        assert "regulation" in output
+        assert "45" in output
+
+    def test_shows_aggregation_numeric_stats(self):
+        """Aggregation section shows numeric min/avg/max."""
+        from custom_analyser.cli import _display_final_summary
+        buf = StringIO()
+        console = Console(file=buf, no_color=True, width=80)
+        config = _make_config_mock()
+        result = _make_run_result()
+        aggregation = _make_aggregation()
+
+        _display_final_summary(config, result, aggregation, console=console)
+        output = buf.getvalue()
+
+        assert "confidence" in output
+        assert "0.65" in output
+        assert "0.87" in output
+        assert "0.98" in output
+
+    def test_no_aggregation_when_none(self):
+        """No aggregation section when aggregation is None."""
+        from custom_analyser.cli import _display_final_summary
+        buf = StringIO()
+        console = Console(file=buf, no_color=True, width=80)
+        config = _make_config_mock()
+        result = _make_run_result()
+
+        _display_final_summary(config, result, None, console=console)
+        output = buf.getvalue()
+
+        assert "AGGREGATION" not in output
+
+    def test_shows_output_path(self):
+        """Displays the output directory path."""
+        from custom_analyser.cli import _display_final_summary
+        buf = StringIO()
+        console = Console(file=buf, no_color=True, width=80)
+        config = _make_config_mock()
+        result = _make_run_result()
+
+        _display_final_summary(config, result, None, console=console)
+        output = buf.getvalue()
+
+        assert "output/classification_v1/run_1" in output
+
+    def test_high_cardinality_field(self):
+        """Fields with no value_counts or numeric_stats show see-output note."""
+        from custom_analyser.cli import _display_final_summary
+        buf = StringIO()
+        console = Console(file=buf, no_color=True, width=80)
+        config = _make_config_mock()
+        result = _make_run_result()
+        aggregation = _make_aggregation(
+            field_discovery={
+                "reasoning": {"count": 89, "percentage": 100.0},
+            },
+            value_counts={},
+            numeric_stats={},
+        )
+
+        _display_final_summary(config, result, aggregation, console=console)
+        output = buf.getvalue()
+
+        assert "reasoning" in output

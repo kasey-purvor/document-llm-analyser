@@ -271,3 +271,234 @@ def _resolve_run_mode(
         "config to create a new version."
     )
     sys.exit(1)
+
+
+def _display_preflight(
+    config, preflight, run_mode: RunMode,
+    *, console=None,
+) -> None:
+    """Render the pre-flight summary panel (design.md Section 11).
+
+    Args:
+        config: Validated Config object.
+        preflight: PreflightResult from orchestrator.preflight().
+        run_mode: Resolved RunMode.
+        console: Rich console for output (injectable for testing).
+    """
+    from rich.console import Console
+    from rich.panel import Panel
+    from rich.table import Table
+    console = console or Console()
+    ce = preflight.cost_estimate
+
+    # Header
+    console.print()
+    console.rule(
+        f"[bold] ANALYSIS: {config.analysis_key} (run {run_mode.run_number}) [/bold]",
+        style="bold",
+    )
+    console.print()
+
+    # Source
+    source = f"{config.database.name}.{config.database.collection}"
+    console.print(f" Source:     {source}")
+
+    # Documents
+    doc_str = f"{preflight.document_count} matched"
+    if config.selection.limit:
+        doc_str += f" (limit: {config.selection.limit})"
+    console.print(f" Documents:  {doc_str}")
+
+    # Model
+    console.print(f" Model:      {config.llm.model_id}")
+
+    # Cost estimate (omit if zero pricing)
+    if ce.estimated_cost > 0:
+        console.print(
+            f" Est. cost:  ~${ce.estimated_cost:.2f} "
+            f"({ce.total_estimated_tokens:,} tokens)"
+        )
+
+    # Field coverage (only if any below 100%)
+    incomplete = {
+        name: fc for name, fc in preflight.field_coverage.items()
+        if fc.percentage < 100.0
+    }
+    if incomplete:
+        console.print()
+        table = Table(show_header=True, show_edge=False, pad_edge=False)
+        table.add_column("Field")
+        table.add_column("Coverage", justify="right")
+        table.add_column("Count", justify="right")
+        for name, fc in incomplete.items():
+            table.add_row(
+                name,
+                f"{fc.percentage:.1f}%",
+                f"{fc.docs_with_field}/{fc.total_docs}",
+            )
+        console.print(table)
+
+    # Resume stats
+    if run_mode.resume_stats:
+        rs = run_mode.resume_stats
+        console.print(
+            f"\n Resumed — {rs['skip']} already complete, "
+            f"{rs['retry']} to retry, {rs['new']} new"
+        )
+
+    # Dry-run extras: sample documents and rendered prompt
+    if run_mode.dry_run and preflight.sample_documents:
+        console.print("\n [bold]Sample documents:[/bold]")
+        for i, sample in enumerate(preflight.sample_documents):
+            console.print(f"\n   Document {i + 1}:")
+            for field_name, value in sample.items():
+                display_val = str(value)
+                if len(display_val) > 200:
+                    display_val = display_val[:200] + "..."
+                console.print(f"     {field_name}: {display_val}")
+
+        console.print("\n [bold]Rendered prompt (document 1):[/bold]")
+        console.print(Panel(preflight.sample_prompt, expand=False))
+
+    console.print()
+
+
+def _format_duration(seconds: float) -> str:
+    """Format seconds as human-readable duration (e.g., '2m 45s')."""
+    if seconds < 60:
+        return f"{seconds:.1f}s"
+    minutes = int(seconds // 60)
+    secs = int(seconds % 60)
+    return f"{minutes}m {secs:02d}s"
+
+
+def _display_final_summary(
+    config, run_result, aggregation: dict | None,
+    *, console=None,
+) -> None:
+    """Render the final summary after run completion (design.md Section 11).
+
+    Args:
+        config: Validated Config object.
+        run_result: RunResult from orchestrator.run().
+        aggregation: AggregationSummary dict or None.
+        console: Rich console for output (injectable for testing).
+    """
+    from rich.console import Console
+    console = console or Console()
+
+    # Header
+    header = "COMPLETE" if run_result.status == "completed" else "INTERRUPTED"
+    console.print()
+    console.rule(
+        f"[bold] {header}: {config.analysis_key} (run {run_result.run_number}) [/bold]",
+        style="bold",
+    )
+    console.print()
+
+    # Result counts
+    console.print(
+        f" Results:   {run_result.success_count} successful "
+        f"| {run_result.error_count} error "
+        f"| {run_result.skipped_count} skipped"
+    )
+
+    # Duration and rate
+    processed = run_result.success_count + run_result.error_count
+    duration_str = _format_duration(run_result.total_duration_seconds)
+    if run_result.total_duration_seconds > 0 and processed > 0:
+        rate = processed / (run_result.total_duration_seconds / 60)
+        console.print(f" Duration:  {duration_str} ({rate:.1f} docs/min)")
+    else:
+        console.print(f" Duration:  {duration_str}")
+
+    # Tokens and cost
+    total_tokens = (
+        run_result.total_tokens["input"] + run_result.total_tokens["output"]
+    )
+    if run_result.total_cost > 0:
+        console.print(
+            f" Tokens:    {total_tokens:,} (~${run_result.total_cost:.2f})"
+        )
+    else:
+        console.print(f" Tokens:    {total_tokens:,}")
+
+    # Aggregation
+    if aggregation is not None:
+        console.print()
+        console.rule(
+            f"[bold] AGGREGATION "
+            f"({aggregation['success_count']} successful documents, "
+            f"{aggregation['error_count']} error) [/bold]",
+            style="dim",
+        )
+        console.print()
+
+        fd = aggregation.get("field_discovery", {})
+        vc = aggregation.get("value_counts", {})
+        ns = aggregation.get("numeric_stats", {})
+
+        for field_name, info in fd.items():
+            count = info["count"]
+            pct = info["percentage"]
+            success_count = aggregation["success_count"]
+
+            if field_name in vc:
+                # Value counts
+                values = vc[field_name]
+                unique_count = len(values)
+                console.print(
+                    f" [bold]{field_name}[/bold] "
+                    f"({unique_count} unique, {count}/{success_count} — {pct:.0f}%):"
+                )
+                for val, val_count in sorted(
+                    values.items(), key=lambda x: -x[1],
+                ):
+                    val_pct = (
+                        val_count / count * 100 if count > 0 else 0
+                    )
+                    console.print(
+                        f"   {val:<20s} {val_count:>5d} ({val_pct:.0f}%)"
+                    )
+                console.print()
+
+            elif field_name in ns:
+                # Numeric stats
+                stats = ns[field_name]
+                console.print(
+                    f" [bold]{field_name}[/bold] "
+                    f"(numeric, {count}/{success_count} — {pct:.0f}%):"
+                )
+                console.print(
+                    f"   min={stats['min']} | avg={stats['mean']} "
+                    f"| max={stats['max']}"
+                )
+                console.print()
+
+            else:
+                # High cardinality or no special handling
+                console.print(
+                    f" [bold]{field_name}[/bold] "
+                    f"({count}/{success_count} — {pct:.0f}%): "
+                    f"see output file"
+                )
+                console.print()
+
+        # Custom aggregation
+        if aggregation.get("custom"):
+            console.print(" [bold]Custom aggregations:[/bold]")
+            for key, value in aggregation["custom"].items():
+                console.print(f"   {key}: {value}")
+            console.print()
+
+    # Output path
+    console.print(
+        f" Output: output/{config.analysis_key}/run_{run_result.run_number}/"
+    )
+
+    # Resume hint for interrupted runs
+    if run_result.status == "interrupted":
+        console.print(" Use --resume to continue.")
+
+    console.rule(style="bold")
+    console.print()
