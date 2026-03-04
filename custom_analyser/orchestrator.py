@@ -11,7 +11,8 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from itertools import islice
+from typing import Callable
 
 import pymongo
 import tiktoken
@@ -60,7 +61,7 @@ class PreflightResult:
     """All data the CLI needs for the pre-flight display. See data.md 4.5."""
 
     document_count: int
-    field_coverage: dict[str, Any]  # dict[str, FieldCoverage]
+    field_coverage: dict[str, FieldCoverage]
     cost_estimate: CostEstimate
     version_status: VersionStatus
 
@@ -108,15 +109,6 @@ def _extract_fields_from_sample(document: dict, fields: list[str]) -> dict:
             current = current[part]
         result[field_path] = current
     return result
-
-
-def _take(iterator, n):
-    """Yield up to n items from an iterator."""
-    for _ in range(n):
-        try:
-            yield next(iterator)
-        except StopIteration:
-            return
 
 
 def _check_array_in_path(samples: list[dict], fields: list[str]) -> None:
@@ -349,10 +341,8 @@ class Orchestrator:
 
         # JSON schema
         json_schema = None
-        json_schema_str = None
         if config.output_schema:
             json_schema = build_json_schema(config.output_schema)
-            json_schema_str = json_schema  # build_prompt expects the dict
 
         # Audit record
         original_config_snapshot = None
@@ -403,7 +393,7 @@ class Orchestrator:
             t0 = time.monotonic()
             full_prompt = build_prompt(
                 config.prompt, doc.source_fields, config.field_format,
-                json_schema_str,
+                json_schema,
             )
 
             error_type = None
@@ -437,31 +427,15 @@ class Orchestrator:
                 except FatalProviderError:
                     raise  # Propagates through future to main thread
 
-                except LLMError as e:
-                    error_type = e.error_type
+                except (LLMError, ParseError, SchemaValidationError) as e:
+                    if isinstance(e, SchemaValidationError):
+                        error_type = "validation_error"
+                    else:
+                        error_type = e.error_type
                     error_message = e.message
                     retries = attempt
-                    if not e.retriable or attempt == max_attempts - 1:
-                        break
-                    backoff = config.processing.backoff_seconds
-                    sleep_time = backoff[min(attempt, len(backoff) - 1)]
-                    time.sleep(sleep_time)
-
-                except ParseError as e:
-                    error_type = e.error_type
-                    error_message = e.message
-                    retries = attempt
-                    if attempt == max_attempts - 1:
-                        break
-                    backoff = config.processing.backoff_seconds
-                    sleep_time = backoff[min(attempt, len(backoff) - 1)]
-                    time.sleep(sleep_time)
-
-                except SchemaValidationError as e:
-                    error_type = "validation_error"
-                    error_message = e.message
-                    retries = attempt
-                    if attempt == max_attempts - 1:
+                    non_retriable = isinstance(e, LLMError) and not e.retriable
+                    if non_retriable or attempt == max_attempts - 1:
                         break
                     backoff = config.processing.backoff_seconds
                     sleep_time = backoff[min(attempt, len(backoff) - 1)]
@@ -563,7 +537,7 @@ class Orchestrator:
                 futures = {}
 
                 # Fill initial batch
-                for doc in _take(doc_iter, config.processing.max_concurrent):
+                for doc in islice(doc_iter, config.processing.max_concurrent):
                     futures[executor.submit(worker, doc)] = doc
 
                 while futures:
