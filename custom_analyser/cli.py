@@ -7,6 +7,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import dotenv
 import pymongo.errors
 import yaml
 from pydantic import ValidationError
@@ -656,6 +657,7 @@ def main(argv: list[str] | None = None) -> None:
     Args:
         argv: Argument list. None = sys.argv[1:] (for testing).
     """
+    dotenv.load_dotenv()
     console = Console()
     args = _parse_args(argv)
     orchestrator = None

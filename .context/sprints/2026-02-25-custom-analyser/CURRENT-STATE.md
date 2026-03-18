@@ -2,12 +2,12 @@
 
 **Sprint Folder:** `.context/sprints/2026-02-25-custom-analyser/`
 **Last Updated:** 2026-03-04
-**Updated By:** Implementer (chunk 7 review fixes complete)
+**Updated By:** Implementer (chunk A complete, sprint done)
 **Sprint Goal:** Build the custom analyser CLI tool from design spec to working software
 
 ## Status
 
-🟢 On Track
+✅ Sprint Complete
 
 ## Chunk Progress
 
@@ -20,30 +20,20 @@
 | 05 — Output & Monitoring | [05-output-monitoring.md](implementation/05-output-monitoring.md) | ✅ Complete | ✅1-8 |
 | 06 — Orchestrator | [06-orchestrator.md](implementation/06-orchestrator.md) | ✅ Complete | ✅1-9 |
 | 07 — CLI & Console Interface | [07-cli-console-interface.md](implementation/07-cli-console-interface.md) | ✅ Complete + Reviewed | ✅1-9 |
-| A — End-to-End Tests | — | 🔄 Scoped, awaiting chunk 7 | |
+| A — End-to-End Tests | [0A-end-to-end-tests.md](implementation/0A-end-to-end-tests.md) | ✅ Complete | ✅1-5 |
 
 ## Current Work
 
-**Chunk:** 07 — CLI & Console Interface — ✅ Complete + Reviewed
-**Tests:** 293 total passing (73 new CLI/aggregator tests + 220 existing)
+**Chunk:** A — End-to-End Tests — ✅ Complete
+**Tests:** 297 total (293 unit/integration + 4 E2E). E2E tests excluded from default `pytest` runs via `addopts`.
 **Deliverables:**
-- `custom_analyser/cli.py` — RunMode dataclass, _parse_args, _confirm, _display_config_diff, _resolve_run_mode, _display_preflight, _format_duration, _display_final_summary, ProgressDisplay class, main()
-- `custom_analyser/__main__.py` — Rewritten to import and call cli.main()
-- `custom_analyser/orchestrator.py` — Added PreflightResult.sample_documents/sample_prompt, RunResult.status
-- `custom_analyser/result_aggregator.py` — Added unique_count to field_discovery for high-cardinality fields
-- `tests/test_cli.py` — 73 tests across 8 test classes (TestParseArgs, TestConfirm, TestDisplayConfigDiff, TestResolveRunMode, TestDisplayPreflight, TestDisplayFinalSummary, TestProgressDisplay, TestMain)
-- `tests/test_result_aggregator.py` — 1 new test (test_high_cardinality_stores_unique_count)
+- `tests/test_e2e.py` — 4 E2E scenarios (happy path, dry run, resume, context length exceeded)
+- `pyproject.toml` — `e2e` marker registered, `addopts = "-m 'not e2e'"` to exclude from default runs
 
-**Review fixes applied (6):**
-1. `yaml.YAMLError` catch added to `main()` — malformed YAML now shows clean error message
-2. `_display_config_diff` filters out operational keys (processing, logging, pricing) via `_OPERATIONAL_KEYS` frozenset
-3. Removed redundant `run_mode.dry_run = args.dry_run` in `main()` — `_resolve_run_mode` already sets it
-4. Moved 3 local imports (`RichText`, `RichPanel`, `Group`) out of `_update_display()` hot path into `__init__`
-5. High-cardinality field display matches design.md: `(N unique values, count/total — pct%)` + `[high cardinality - see output file]`
-6. `result_aggregator.aggregate()` stores `unique_count` in `field_discovery` for high-cardinality fields
+**No deviations.** All tasks executed as planned. E2E tests verified as correctly skipped when `OPENAI_API_KEY` not set, and correctly deselected from default `pytest` runs.
 
-### Previous Chunk (06 — Orchestrator)
-Complete + Reviewed. 41 orchestrator tests, 220 total passing. 4 post-review fixes applied.
+### Previous Chunk (07 — CLI & Console Interface)
+Complete + Reviewed. 73 CLI/aggregator tests, 293 total passing. 6 review fixes applied.
 
 ## Deviations
 
@@ -65,10 +55,9 @@ Complete + Reviewed. 41 orchestrator tests, 220 total passing. 4 post-review fix
 
 - None
 
-## Notes for Next Session
+## Notes
 
-- **Chunks 01–07 all complete + reviewed** — 293 tests passing, 0 failures
-- Next: Chunk A (End-to-End Tests) — scoped in PLAN.md, awaiting planning
-- Chunk 07 review findings addressed: yaml error handling, config diff filtering, high-cardinality display, aggregator unique_count
-- Chunk 07 deviations: Console no_color=True instead of force_terminal=True for test assertions. Top-level imports instead of lazy imports in main(). Review fixes imported YAMLError directly to avoid mock conflicts.
-- Review items deferred (non-blocking, all chunks): `_extract_field` null ambiguity (C3), `AuditClient.create_run_record` input mutation (C3), `sample_documents` returns ObjectId in `_id` (C3), context-length check gating (C4), `_PROVIDER_BASE_URLS` dead code (C4), disk read-back for aggregation (C6 perf)
+- **All chunks complete** — 297 total tests (293 unit/integration + 4 E2E)
+- E2E tests run with: `pytest -m e2e -o "addopts=" -v` (requires `OPENAI_API_KEY` + local MongoDB)
+- E2E tests have not been run against real OpenAI API yet — verified only that they skip correctly when key is absent
+- Deferred items (non-blocking, all chunks): `_extract_field` null ambiguity (C3), `AuditClient.create_run_record` input mutation (C3), `sample_documents` returns ObjectId in `_id` (C3), context-length check gating (C4), `_PROVIDER_BASE_URLS` dead code (C4), disk read-back for aggregation (C6 perf)
